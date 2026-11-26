@@ -1,0 +1,13 @@
+# Библиотеки, которые нужны проекту. Устанавливаются командой setup_dev.bat
+# (или вручную: .venv\Scripts\pip install -r requirements.txt)
+
+# --- нужны самой программе ---
+yt-dlp           # скачивание с SoundCloud и YouTube
+customtkinter    # современный тёмный интерфейс
+send2trash       # удаление файлов в Корзину
+mutagen          # чтение/запись тегов MP3 (название, артист, обложка…)
+
+# --- нужны только для сборки .exe ---
+pyinstaller      # превращает Python-проект в SCDownloader.exe
+pillow           # рисует иконку (tools/make_icon.py)
+imageio-ffmpeg   # отсюда setup_dev.bat берёт готовый ffmpeg.exe
