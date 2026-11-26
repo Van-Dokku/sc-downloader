@@ -1,0 +1,10 @@
+# Виртуальное окружение и файлы сборки — их не храним в проекте
+.venv/
+build/
+dist/
+release/
+__pycache__/
+*.pyc
+*.spec
+# ffmpeg большой (~100 МБ) — его скачивает setup_dev.bat
+bin/
