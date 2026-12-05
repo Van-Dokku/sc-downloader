@@ -11,7 +11,7 @@ import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Callable
 
-from . import config, downloader
+from . import config, downloader, updater
 
 
 class BridgeServer:
@@ -19,7 +19,7 @@ class BridgeServer:
 
     def __init__(
         self,
-        on_download: Callable[[str], dict],
+        on_download: Callable[..., dict],
         get_folder_name: Callable[[], str],
         get_sync_state: Callable[[], dict] | None = None,
         on_set_sync: Callable[[bool], dict] | None = None,
@@ -63,6 +63,7 @@ class BridgeServer:
                 path = self.path.split("?")[0]
                 if path == "/api/ping":
                     sync_info = bridge._get_sync_state() if bridge._get_sync_state else {}
+                    upd_info = updater.get_cached_update_info()
                     self._send_json(200, {
                         "ok": True,
                         "app": config.APP_NAME,
@@ -71,6 +72,8 @@ class BridgeServer:
                         "sync_mode": bool(sync_info.get("sync_mode", False)),
                         "sync_folder": str(sync_info.get("sync_folder") or ""),
                         "sync_folder_name": str(sync_info.get("sync_folder_name") or ""),
+                        "subscriber_hq": config.get_subscriber_hq(),
+                        "latest_version": str(upd_info.get("latest_version") or ""),
                     })
                     return
                 self._send_json(404, {"ok": False, "error": "Not found"})
@@ -110,7 +113,19 @@ class BridgeServer:
                     self._send_json(400, {"ok": False, "error": "Invalid track URL"})
                     return
 
+                hq_raw = (data or {}).get("hq")
+                hq = None if hq_raw is None else bool(hq_raw)
+                sc_token = str((data or {}).get("sc_oauth_token") or "").strip() or None
+                audio_format = str((data or {}).get("format") or "mp3").strip().lower()
+
                 try:
+                    res = bridge._on_download(
+                        url,
+                        audio_format=audio_format,
+                        subscriber_hq=hq,
+                        sc_oauth_token=sc_token,
+                    )
+                except TypeError:
                     res = bridge._on_download(url)
                 except Exception as e:
                     self._send_json(500, {"ok": False, "error": str(e) or "Internal error"})

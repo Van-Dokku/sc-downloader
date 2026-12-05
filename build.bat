@@ -20,6 +20,10 @@ rem   --add-binary/--add-data  положить ffmpeg и иконку внут�
 .venv\Scripts\python.exe -m PyInstaller --noconfirm --clean --windowed --name SCDownloader ^
   --icon icon.ico ^
   --collect-all customtkinter ^
+  --hidden-import mutagen.wave ^
+  --hidden-import mutagen.id3 ^
+  --hidden-import mutagen.aiff ^
+  --hidden-import mutagen.flac ^
   --add-binary "bin\ffmpeg.exe;bin" ^
   --add-data "icon.ico;." ^
   --add-data "logo.png;." ^

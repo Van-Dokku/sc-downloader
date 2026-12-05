@@ -1,9 +1,10 @@
 """
 embers.py — тёплый прогресс-бар с деликатным эффектом «искорок от костра» для CustomTkinter.
 
-В состоянии покоя (value == 0) не запускает лишних таймеров и не нагружает процессор.
-Во время загрузки от горящего края шкалы прогресса поднимаются едва заметные оранжевые искорки
-со случайным углом, траекторией и радиусом затухания; при завершении (burst) — мягкий всплеск.
+Оптимизирован для плавного изменения размера окна:
+  • В состоянии покоя (value == 0) не запускает лишних таймеров;
+  • При перерисовке/ресайзе не уничтожает весь Canvas через delete("all"), а обновляет
+    координаты полосы и наконечника через coords(), коалесцируя события <Configure> (60 FPS).
 """
 import math
 import random
@@ -25,6 +26,7 @@ class EmberProgressBar(ctk.CTkFrame):
         self._value = 0.0
         self._particles: list[dict] = []
         self._after_id: str | None = None
+        self._resize_after: str | None = None
         self._tick_counter = 0
 
         self.canvas = tk.Canvas(
@@ -35,7 +37,22 @@ class EmberProgressBar(ctk.CTkFrame):
             bd=0,
         )
         self.canvas.pack(fill="both", expand=True)
-        self.canvas.bind("<Configure>", lambda _e: self._redraw())
+
+        # Постоянные примитивы шкалы (переиспользуются без delete('all'))
+        self._track_id = self.canvas.create_rectangle(2, 21, 10, 26, fill=self._track_color, outline="")
+        self._fill_id = self.canvas.create_rectangle(2, 21, 2, 26, fill=self._accent_color, outline="", state="hidden")
+        self._tip_id = self.canvas.create_rectangle(2, 21, 2, 26, fill="#ff8533", outline="", state="hidden")
+
+        self.canvas.bind("<Configure>", self._on_configure)
+
+    def _on_configure(self, _e=None) -> None:
+        if self._resize_after is not None:
+            return
+        self._resize_after = self.after(16, self._flush_resize)
+
+    def _flush_resize(self) -> None:
+        self._resize_after = None
+        self._redraw_bar()
 
     def set(self, value: float) -> None:
         """Устанавливает долю прогресса [0.0..1.0]."""
@@ -43,7 +60,7 @@ class EmberProgressBar(ctk.CTkFrame):
         self._value = max(0.0, min(1.0, float(value)))
         if 0.0 < self._value < 1.0 and abs(self._value - prev) > 0.005:
             self._spawn_from_tip(random.randint(1, 2), spread_y=0.9)
-        self._redraw()
+        self._redraw_bar()
         if (0.0 < self._value < 1.0 or self._particles) and self._after_id is None:
             self._schedule_tick()
 
@@ -61,24 +78,44 @@ class EmberProgressBar(ctk.CTkFrame):
                 life=random.randint(18, 32),
                 radius=random.uniform(1.4, 2.8),
             )
-        self._redraw()
+        self._redraw_particles()
         if self._after_id is None:
             self._schedule_tick()
 
     def stop(self) -> None:
         """Останавливает цикл анимации при закрытии окна."""
-        if self._after_id is not None:
+        for aid_attr in ("_after_id", "_resize_after"):
+            aid = getattr(self, aid_attr, None)
+            if aid is not None:
+                try:
+                    self.after_cancel(aid)
+                except tk.TclError:
+                    pass
+                setattr(self, aid_attr, None)
+        for p in self._particles:
             try:
-                self.after_cancel(self._after_id)
+                self.canvas.delete(p["cid"])
             except tk.TclError:
                 pass
-            self._after_id = None
         self._particles.clear()
 
     def _add_particle(self, x: float, y: float, vx: float, vy: float, life: int, radius: float) -> None:
         if len(self._particles) >= 48:
-            self._particles.pop(0)
+            old = self._particles.pop(0)
+            try:
+                self.canvas.delete(old["cid"])
+            except tk.TclError:
+                pass
+        cid = self.canvas.create_oval(
+            x - radius,
+            y - radius,
+            x + radius,
+            y + radius,
+            fill=_PALETTE[0],
+            outline="",
+        )
         self._particles.append({
+            "cid": cid,
             "x": x,
             "y": y,
             "vx": vx,
@@ -93,7 +130,6 @@ class EmberProgressBar(ctk.CTkFrame):
         w = max(100, self.canvas.winfo_width() or 600)
         tip_x = max(8.0, min(w - 6.0, (w - 4) * self._value + 2))
         for _ in range(count):
-            # Большинство искр от активного кончика, часть — чуть левее по горячему шлейфу
             offset_x = random.uniform(-min(36.0, tip_x * 0.35), 3.0)
             self._add_particle(
                 x=max(4.0, tip_x + offset_x),
@@ -118,6 +154,10 @@ class EmberProgressBar(ctk.CTkFrame):
         for p in self._particles:
             p["age"] += 1
             if p["age"] >= p["life"]:
+                try:
+                    self.canvas.delete(p["cid"])
+                except tk.TclError:
+                    pass
                 continue
             p["phase"] += 0.25
             p["x"] += p["vx"] + math.sin(p["phase"]) * 0.25
@@ -126,41 +166,42 @@ class EmberProgressBar(ctk.CTkFrame):
             p["vy"] -= 0.015  # лёгкая тяга тепла вверх
             if p["y"] >= 1.0:
                 alive.append(p)
+            else:
+                try:
+                    self.canvas.delete(p["cid"])
+                except tk.TclError:
+                    pass
         self._particles = alive
 
-        self._redraw()
+        self._redraw_bar()
+        self._redraw_particles()
         if self._particles or (0.0 < self._value < 1.0):
             self._schedule_tick()
 
-    def _redraw(self) -> None:
+    def _redraw_bar(self) -> None:
         c = self.canvas
         w = c.winfo_width()
         if w <= 4:
             return
-        c.delete("all")
-
-        # Полоса прогресса внизу области (y = 20..26)
         bar_y0, bar_y1 = 21, 26
-        c.create_rectangle(2, bar_y0, w - 2, bar_y1, fill=self._track_color, outline="")
-
+        c.coords(self._track_id, 2, bar_y0, w - 2, bar_y1)
         if self._value > 0.0:
             fill_x = max(6, int(round(2 + (w - 4) * self._value)))
-            c.create_rectangle(2, bar_y0, fill_x, bar_y1, fill=self._accent_color, outline="")
-            # Горящий наконечник шкалы
             tip_start = max(2, fill_x - 14)
-            c.create_rectangle(tip_start, bar_y0, fill_x, bar_y1, fill="#ff8533", outline="")
+            c.coords(self._fill_id, 2, bar_y0, fill_x, bar_y1)
+            c.coords(self._tip_id, tip_start, bar_y0, fill_x, bar_y1)
+            c.itemconfig(self._fill_id, state="normal")
+            c.itemconfig(self._tip_id, state="normal")
+        else:
+            c.itemconfig(self._fill_id, state="hidden")
+            c.itemconfig(self._tip_id, state="hidden")
 
-        # Рисуем мягкие оранжевые искорки над шкалой
+    def _redraw_particles(self) -> None:
+        c = self.canvas
         for p in self._particles:
             ratio = p["age"] / max(1, p["life"])
             idx = min(len(_PALETTE) - 1, int(ratio * len(_PALETTE)))
             color = _PALETTE[idx]
             r = max(0.8, p["r"] * (1.0 - 0.45 * ratio))
-            c.create_oval(
-                p["x"] - r,
-                p["y"] - r,
-                p["x"] + r,
-                p["y"] + r,
-                fill=color,
-                outline="",
-            )
+            c.coords(p["cid"], p["x"] - r, p["y"] - r, p["x"] + r, p["y"] + r)
+            c.itemconfig(p["cid"], fill=color)

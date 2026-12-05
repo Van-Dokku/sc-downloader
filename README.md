@@ -1,9 +1,9 @@
-# SC Downloader (Desktop v1.4)
+# SC Downloader (Desktop v1.8 + Firefox v1.8.0)
 
-Программа для Windows: вставляешь ссылку на трек с **SoundCloud** или **YouTube**, получаешь **MP3 320 kbps CBR** с тегами ID3v2.3 и обложкой. Есть библиотека с папками, сортировка, история скачиваний, локализация **RU / EN** и локальный мост для **расширения Firefox**.
+Программа для Windows: вставляешь ссылку на трек или плейлист с **SoundCloud** или **YouTube**, получаешь студийный файл в одном из 4 форматов (**MP3 320 kbps CBR**, **WAV**, **FLAC**, **AIFF**) с обложкой, автоанализом **BPM / Key** (колесо Камелота `8A` ⇄ классические ноты `Am / C`) и индикацией реального битрейта потока. Включает библиотеку с плавными сплиттерами 120 Гц, витрину обложки до 440×440 px, встроенный мини-плеер со звуковой волной, стикеры **DJ-заметок**, Чёрный список метаданных, иллюстрированный Гайд, фоновый логгер, локализацию **RU / EN** и мост для **расширения Firefox**.
 
 > [!TIP]
-> **Скачать готовую программу (Windows):** перейдите в раздел [**Releases**](../../releases/latest) и скачайте **`SCDownloader_v1.4.zip`** — распакуйте и запустите `SCDownloader.exe` (Python устанавливать не нужно).
+> **Скачать готовую программу (Windows):** перейдите в раздел [**Releases**](https://github.com/Van-Dokku/sc-downloader/releases) и скачайте **`SCDownloader_v1.8.zip`** — распакуйте и запустите `SCDownloader.exe` (Python и FFmpeg устанавливать не нужно).
 
 ---
 
@@ -26,22 +26,31 @@
 sc-downloader/
 ├── main.py              ← точка входа: запускает окно
 ├── app/
-│   ├── ui.py            ← интерфейс (CustomTkinter), вкладки, галочки, сортировка
-│   ├── downloader.py    ← «мотор»: SoundCloud / YouTube / Bandcamp / Dailymotion → MP3 + ID3
-│   ├── bridge.py        ← локальный HTTP-мост для Firefox-расширения (127.0.0.1:17891)
-│   ├── library.py       ← операции с папками и файлами (создать, переместить, удалить)
-│   ├── db.py            ← история скачиваний (SQLite)
-│   ├── i18n.py          ← локализация интерфейса (RU / EN)
-│   ├── embers.py        ← прогресс-бар с анимацией искр
-│   └── config.py        ← пути и настройки
+│   ├── ui.py             ← интерфейс (CustomTkinter), вкладки, сплиттеры 120 Гц, история в плеере
+│   ├── downloader.py     ← «мотор»: SoundCloud / YouTube → MP3 / WAV / FLAC / AIFF + честный битрейт
+│   ├── player.py         ← скрываемый мини-плеер (MCI), эквалайзер волны и авто-освобождение файла
+│   ├── audio_analysis.py ← расчёт BPM и тональности (Камелот 8A ⇄ музыкальные ноты Am / C)
+│   ├── guide.py          ← адаптивный иллюстрированный Гайд (авто-режим значков при узкой ширине)
+│   ├── logger.py         ← фоновое логирование с ротацией 1 МБ и ненавязчивый просмотрщик логов
+│   ├── bridge.py         ← локальный HTTP-мост для Firefox-расширения (127.0.0.1:17891)
+│   ├── blacklist.py      ← чёрный список метаданных с Unicode-нормализацией
+│   ├── notes.py          ← панель DJ-заметок (Sticky Notes) со смахиванием
+│   ├── updater.py        ← проверка и автоустановка обновлений через GitHub Releases
+│   ├── fx.py             ← 120-Гц сплиттеры, синие искорки обновления, всплывающие подсказки
+│   ├── icons.py          ← векторные значки высокого разрешения, инфографики и кэш обложек
+│   ├── library.py        ← операции с папками/треками и диапазоны давности добавления
+│   ├── db.py             ← история скачиваний (SQLite)
+│   ├── i18n.py           ← локализация интерфейса (RU / EN)
+│   ├── embers.py         ← прогресс-бар с анимацией искр
+│   └── config.py         ← пути и настройки (%APPDATA%\SCDownloader)
 ├── tools/
-│   ├── make_icon.py     ← генератор icon.ico, logo.png и иконок расширения
-│   ├── make_release.py  ← сборка портативного архива release/SCDownloader_v*.zip
-│   └── release_files/   ← ярлык и инструкция для пользователей
-├── requirements.txt     ← зависимости Python
-├── setup_dev.bat        ← первичная настройка окружения (.venv + ffmpeg)
-├── run.bat              ← запуск из исходников
-└── build.bat            ← сборка .exe и релизного архива
+│   ├── make_icon.py      ← генератор icon.ico, logo.png и иконок расширения
+│   ├── make_release.py   ← сборка портативного архива release/SCDownloader_v*.zip
+│   └── release_files/    ← ярлык и инструкция для пользователей
+├── requirements.txt      ← зависимости Python
+├── setup_dev.bat         ← первичная настройка окружения (.venv + ffmpeg)
+├── run.bat               ← запуск из исходников
+└── build.bat             ← сборка .exe и релизного архива `release\SCDownloader_v1.8.zip`
 ```
 
 ---
@@ -51,7 +60,7 @@ sc-downloader/
 1. Установите [Python 3.10+](https://www.python.org/downloads/) (с галочкой **Add python.exe to PATH**).
 2. Запустите **`setup_dev.bat`** (один раз) — создаст `.venv`, установит библиотеки и скачает `ffmpeg.exe` в `bin/`.
 3. **`run.bat`** — запуск из исходников.
-4. **`build.bat`** — сборка `dist\SCDownloader\SCDownloader.exe` и архива `release\SCDownloader_v1.4.zip`.
+4. **`build.bat`** — сборка `dist\SCDownloader\SCDownloader.exe` и архива `release\SCDownloader_v1.8.zip`.
 
 ---
 
