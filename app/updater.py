@@ -28,7 +28,7 @@ import zipfile
 from pathlib import Path
 from typing import Callable
 
-from . import config
+from . import config, logger
 
 _CACHE_LOCK = threading.Lock()
 _CACHED_INFO: dict = {}
@@ -147,11 +147,17 @@ def resolve_release_asset(tag: str, clean_ver: str = "", timeout: float = 8.0) -
             with urllib.request.urlopen(req, timeout=timeout) as resp:
                 data = json.loads(resp.read().decode("utf-8"))
             assets = [a for a in (data.get("assets") or []) if str(a.get("name") or "").lower().endswith(".zip")]
-            # Предпочитаем архив десктоп-приложения (не расширение firefox)
-            desktop_assets = [
+            # Предпочитаем архив десктоп-приложения (SCDownloader_v*.zip, не расширение Firefox/Chrome)
+            exact_desktop = [
                 a for a in assets
-                if "firefox" not in str(a.get("name") or "").lower()
-                and "xpi" not in str(a.get("name") or "").lower()
+                if str(a.get("name") or "").lower().startswith("scdownloader")
+            ]
+            desktop_assets = exact_desktop or [
+                a for a in assets
+                if not any(
+                    bad in str(a.get("name") or "").lower()
+                    for bad in ("firefox", "chrome", "cws", "crx", "xpi", "amo", "extension")
+                )
             ]
             chosen = (desktop_assets or assets or [None])[0]
             if chosen and chosen.get("browser_download_url"):
@@ -169,7 +175,11 @@ def resolve_release_asset(tag: str, clean_ver: str = "", timeout: float = 8.0) -
             with urllib.request.urlopen(req, timeout=timeout) as resp:
                 html = resp.read().decode("utf-8", "ignore")
             hrefs = re.findall(r'href="(/Van-Dokku/sc-downloader/releases/download/[^"]+\.zip)"', html, re.I)
-            desktop_hrefs = [h for h in hrefs if "firefox" not in h.lower()]
+            exact_hrefs = [h for h in hrefs if h.rsplit("/", 1)[-1].lower().startswith("scdownloader")]
+            desktop_hrefs = exact_hrefs or [
+                h for h in hrefs
+                if not any(bad in h.lower() for bad in ("firefox", "chrome", "cws", "crx", "xpi", "amo", "extension"))
+            ]
             pick = (desktop_hrefs or hrefs or [""])[0]
             if pick:
                 sha_m = re.search(r"sha256:([0-9a-fA-F]{64})", html)
@@ -284,9 +294,186 @@ def download_and_stage_update(
     }
 
 
+def _ps_quote(val: str) -> str:
+    """Безопасное экранирование строки в одинарных кавычках PowerShell."""
+    return "'" + str(val).replace("'", "''") + "'"
+
+
+def build_ps_update_script(
+    *,
+    wait_pid: int,
+    src_dir: Path,
+    target_dir: Path,
+    exe_name: str,
+    stage_root: Path,
+    relaunch: bool = True,
+) -> str:
+    """
+    Генерирует чистый .NET/PowerShell-скрипт обновления без вызова внешних консольных утилит
+    (без cmd/tasklist/find/robocopy), чтобы Windows Terminal никогда не открывал фоновых вкладок.
+    """
+    log_path = Path(tempfile.gettempdir()) / "sc_downloader_last_update.log"
+    relaunch_str = "$true" if relaunch else "$false"
+    lines = [
+        "param([switch]$Elevated)",
+        "$ErrorActionPreference = 'Stop'",
+        f"$WaitPid   = {int(wait_pid)}",
+        f"$SrcDir    = {_ps_quote(str(src_dir))}",
+        f"$DstDir    = {_ps_quote(str(target_dir))}",
+        f"$ExeName   = {_ps_quote(exe_name)}",
+        f"$StageRoot = {_ps_quote(str(stage_root))}",
+        f"$LogFile   = {_ps_quote(str(log_path))}",
+        f"$Relaunch  = {relaunch_str}",
+        "",
+        "function Write-UpdLog([string]$Msg) {",
+        "    try {",
+        "        $ts = (Get-Date).ToString('yyyy-MM-dd HH:mm:ss')",
+        "        [System.IO.File]::AppendAllText($LogFile, \"[$ts] $Msg`r`n\", [System.Text.Encoding]::UTF8)",
+        "    } catch {}",
+        "}",
+        "",
+        'Write-UpdLog "Updater started (WaitPid=$WaitPid, Src=$SrcDir, Dst=$DstDir, Elevated=$Elevated)"',
+        "try {",
+        "    $p = Get-Process -Id $WaitPid -ErrorAction SilentlyContinue",
+        "    if ($p) {",
+        "        $ok = $p.WaitForExit(20000)",
+        "        if (-not $ok) {",
+        '            Write-UpdLog "WaitForExit timed out; terminating PID $WaitPid"',
+        "            Stop-Process -Id $WaitPid -Force -ErrorAction SilentlyContinue",
+        "            Start-Sleep -Milliseconds 400",
+        "        }",
+        "    }",
+        "} catch {}",
+        "Start-Sleep -Milliseconds 350",
+        "",
+        "function Copy-TreeWithRetry([string]$Source, [string]$Dest) {",
+        "    $files = Get-ChildItem -LiteralPath $Source -Recurse -Force",
+        "    foreach ($item in $files) {",
+        "        $rel = $item.FullName.Substring($Source.Length).TrimStart('\\', '/')",
+        "        if (-not $rel) { continue }",
+        "        $targetPath = Join-Path $Dest $rel",
+        "        if ($item.PSIsContainer) {",
+        "            if (-not (Test-Path -LiteralPath $targetPath)) {",
+        "                [System.IO.Directory]::CreateDirectory($targetPath) | Out-Null",
+        "            }",
+        "        } else {",
+        "            $parentDir = Split-Path -Parent $targetPath",
+        "            if ($parentDir -and -not (Test-Path -LiteralPath $parentDir)) {",
+        "                [System.IO.Directory]::CreateDirectory($parentDir) | Out-Null",
+        "            }",
+        "            $copied = $false",
+        "            $lastErr = $null",
+        "            for ($try = 1; $try -le 14; $try++) {",
+        "                try {",
+        "                    [System.IO.File]::Copy($item.FullName, $targetPath, $true)",
+        "                    $copied = $true",
+        "                    break",
+        "                } catch [System.UnauthorizedAccessException] {",
+        "                    $lastErr = $_",
+        "                    if (-not $Elevated -and $try -ge 3) { throw $_ }",
+        "                    Start-Sleep -Milliseconds 400",
+        "                } catch {",
+        "                    $lastErr = $_",
+        "                    Start-Sleep -Milliseconds 400",
+        "                }",
+        "            }",
+        "            if (-not $copied) { throw $lastErr }",
+        "        }",
+        "    }",
+        "}",
+        "",
+        "try {",
+        "    if (-not (Test-Path -LiteralPath $DstDir)) {",
+        "        [System.IO.Directory]::CreateDirectory($DstDir) | Out-Null",
+        "    }",
+        "    Copy-TreeWithRetry -Source $SrcDir -Dest $DstDir",
+        '    Write-UpdLog "Files copied successfully"',
+        "} catch [System.UnauthorizedAccessException] {",
+        "    if (-not $Elevated) {",
+        '        Write-UpdLog "Access denied in target folder; requesting UAC elevation"',
+        "        $argList = @('-NoProfile', '-NonInteractive', '-WindowStyle', 'Hidden', '-ExecutionPolicy', 'Bypass', '-File', $PSCommandPath, '-Elevated')",
+        "        Start-Process -FilePath 'powershell.exe' -ArgumentList $argList -Verb RunAs -WindowStyle Hidden",
+        "        exit 0",
+        "    }",
+        '    Write-UpdLog ("Copy failed even elevated: " + $_.Exception.Message)',
+        "    exit 1",
+        "} catch {",
+        '    Write-UpdLog ("Copy failed: " + $_.Exception.Message)',
+        "    exit 1",
+        "}",
+        "",
+        "$exePath = Join-Path $DstDir $ExeName",
+        "if ($Relaunch -and (Test-Path -LiteralPath $exePath)) {",
+        '    Write-UpdLog "Launching updated executable: $exePath"',
+        "    Start-Process -FilePath $exePath -WorkingDirectory $DstDir",
+        "}",
+        "Start-Sleep -Milliseconds 400",
+        "try {",
+        "    if (Test-Path -LiteralPath $StageRoot) {",
+        "        Remove-Item -LiteralPath $StageRoot -Recurse -Force -ErrorAction SilentlyContinue",
+        "    }",
+        "    if ($PSCommandPath -and (Test-Path -LiteralPath $PSCommandPath)) {",
+        "        Remove-Item -LiteralPath $PSCommandPath -Force -ErrorAction SilentlyContinue",
+        "    }",
+        "} catch {}",
+        'Write-UpdLog "Update finished cleanly"',
+        "exit 0",
+        "",
+    ]
+    return "\r\n".join(lines)
+
+
+def launch_hidden_ps_script(ps_path: Path) -> subprocess.Popen:
+    """
+    Запускает PowerShell-скрипт строго в скрытом режиме БЕЗ флага DETACHED_PROCESS.
+    ВАЖНО: в Win32 API комбинация CREATE_NO_WINDOW | DETACHED_PROCESS игнорирует CREATE_NO_WINDOW,
+    что в Windows 11 открывало окно Windows Terminal! Используем только CREATE_NO_WINDOW.
+    """
+    CREATE_NO_WINDOW = 0x08000000
+    CREATE_NEW_PROCESS_GROUP = 0x00000200
+    flags = (CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP) if sys.platform == "win32" else 0
+
+    si = None
+    if sys.platform == "win32":
+        si = subprocess.STARTUPINFO()
+        si.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+        si.wShowWindow = 0  # SW_HIDE
+
+    ps_exe = os.path.join(
+        os.environ.get("SystemRoot", r"C:\Windows"),
+        "System32",
+        "WindowsPowerShell",
+        "v1.0",
+        "powershell.exe",
+    )
+    if not os.path.isfile(ps_exe):
+        ps_exe = "powershell.exe"
+
+    return subprocess.Popen(
+        [
+            ps_exe,
+            "-NoProfile",
+            "-NonInteractive",
+            "-WindowStyle",
+            "Hidden",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-File",
+            str(ps_path),
+        ],
+        cwd=str(tempfile.gettempdir()),
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        startupinfo=si,
+        creationflags=flags,
+        close_fds=True,
+    )
+
+
 def apply_staged_update_and_restart(staged_dir: str | Path) -> dict:
     """
-    Запускает отсоединенный .bat-скрипт замены файлов для собранного .exe,
+    Запускает скрытый PowerShell-скрипт замены файлов для собранного .exe,
     либо открывает папку с распакованным релизом при запуске из исходного кода.
     """
     src_dir = Path(staged_dir).resolve()
@@ -302,36 +489,20 @@ def apply_staged_update_and_restart(staged_dir: str | Path) -> dict:
     target_dir = Path(sys.executable).resolve().parent
     exe_name = Path(sys.executable).name
     pid = os.getpid()
-    bat_path = src_dir.parent / "apply_sc_update.bat"
+    stage_base = Path(tempfile.gettempdir()) / "SCDownloader_Update"
+    # Скрипт кладём в корень %TEMP%, чтобы он мог спокойно удалить саму папку SCDownloader_Update
+    ps_path = Path(tempfile.gettempdir()) / f"scdl_apply_update_{pid}.ps1"
 
-    bat_script = "\r\n".join([
-        "@echo off",
-        "chcp 65001 >nul",
-        "setlocal",
-        f'set "PID={pid}"',
-        f'set "SRC={src_dir}"',
-        f'set "DST={target_dir}"',
-        f'set "EXE={exe_name}"',
-        "for /L %%i in (1,1,25) do (",
-        '    tasklist /FI "PID eq %PID%" 2>nul | find /I "%PID%" >nul',
-        "    if errorlevel 1 goto :do_copy",
-        "    timeout /t 1 /nobreak >nul",
-        ")",
-        ":do_copy",
-        'robocopy "%SRC%" "%DST%" /E /IS /IT /R:5 /W:1 /NFL /NDL /NJH /NJS >nul',
-        'start "" "%DST%\\%EXE%"',
-        'rmdir /S /Q "%SRC%\\.." 2>nul',
-        "endlocal",
-        "exit /b 0",
-        "",
-    ])
-    bat_path.write_text(bat_script, encoding="utf-8")
-
-    creation_flags = 0x08000000 | 0x00000008  # CREATE_NO_WINDOW | DETACHED_PROCESS
-    subprocess.Popen(
-        ["cmd.exe", "/c", str(bat_path)],
-        cwd=str(src_dir.parent),
-        creationflags=creation_flags,
-        close_fds=True,
+    ps_script = build_ps_update_script(
+        wait_pid=pid,
+        src_dir=src_dir,
+        target_dir=target_dir,
+        exe_name=exe_name,
+        stage_root=stage_base if stage_base.exists() else src_dir.parent,
+        relaunch=True,
     )
+    # utf-8-sig пишет UTF-8 с BOM — обязательно для корректного чтения кириллицы в Windows PowerShell 5.1
+    ps_path.write_text(ps_script, encoding="utf-8-sig")
+    logger.info(f"Launching hidden self-updater script for PID {pid} -> {target_dir}", tag="UPD")
+    launch_hidden_ps_script(ps_path)
     return {"ok": True, "mode": "restart", "staged_dir": str(src_dir)}

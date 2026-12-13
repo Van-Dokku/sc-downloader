@@ -2,12 +2,14 @@
 # (или вручную: .venv\Scripts\pip install -r requirements.txt)
 
 # --- нужны самой программе ---
-yt-dlp           # скачивание с SoundCloud и YouTube
+yt-dlp           # скачивание с SoundCloud, YouTube и резервных площадок
+curl-cffi        # TLS-impersonation для Dailymotion, Bandcamp и обхода антиботов
+numpy            # быстрый векторный DSP-движок определения BPM и тональности (уровень Rekordbox/Traktor)
 customtkinter    # современный тёмный интерфейс
+pillow           # отрисовка обложек, лайтбокса и иконок интерфейса
 send2trash       # удаление файлов в Корзину
-mutagen          # чтение/запись тегов MP3 (название, артист, обложка…)
+mutagen          # чтение/запись тегов MP3/WAV/AIFF/FLAC (название, артист, обложка…)
 
 # --- нужны только для сборки .exe ---
 pyinstaller      # превращает Python-проект в SCDownloader.exe
-pillow           # рисует иконку (tools/make_icon.py)
 imageio-ffmpeg   # отсюда setup_dev.bat берёт готовый ffmpeg.exe

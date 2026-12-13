@@ -1,10 +1,10 @@
 """
-bridge.py — локальный HTTP-мост для связи с расширением Firefox.
+bridge.py — локальный HTTP-мост для связи с браузерными расширениями (Firefox / Chrome).
 
 Работает строго на 127.0.0.1:17891 (только на этом компьютере).
-Принимает от браузерного расширения запросы на скачивание защищённых треков
-(DRM / Geo-block / 30-сек превью Go+) и передаёт их в очередь десктопного приложения,
-которое находит открытую версию на YouTube и собирает MP3 320 kbps с тегами ID3v2.3.
+Принимает от браузерных расширений запросы на синхронизацию единой папки и скачивание треков,
+передавая их в очередь десктопного приложения. Разрешает запросы только от локальных
+клиентов и расширений (chrome-extension://, moz-extension://), поддерживает Chrome PNA/LNA.
 """
 import json
 import threading
@@ -40,26 +40,47 @@ class BridgeServer:
                 # В windowed-режиме PyInstaller консоль отключена — подавляем вывод
                 return
 
-            def _send_json(self, code: int, payload: dict) -> None:
+            def _resolve_allowed_origin(self) -> str | None:
+                origin = str(self.headers.get("Origin") or "").strip()
+                if not origin:
+                    return "*"
+                low = origin.lower()
+                if low.startswith(("chrome-extension://", "moz-extension://", "extension://")):
+                    return origin
+                return None
+
+            def _send_cors_headers(self, allow_origin: str) -> None:
+                self.send_header("Access-Control-Allow-Origin", allow_origin)
+                self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+                self.send_header("Access-Control-Allow-Headers", "Content-Type")
+                self.send_header("Access-Control-Allow-Private-Network", "true")
+                self.send_header("Vary", "Origin")
+
+            def _send_json(self, code: int, payload: dict, allow_origin: str | None = None) -> None:
                 body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
                 self.send_response(code)
                 self.send_header("Content-Type", "application/json; charset=utf-8")
                 self.send_header("Content-Length", str(len(body)))
-                self.send_header("Access-Control-Allow-Origin", "*")
-                self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
-                self.send_header("Access-Control-Allow-Headers", "Content-Type")
+                if allow_origin:
+                    self._send_cors_headers(allow_origin)
                 self.end_headers()
                 self.wfile.write(body)
 
             def do_OPTIONS(self):
+                allow_origin = self._resolve_allowed_origin()
+                if allow_origin is None:
+                    self._send_json(403, {"ok": False, "error": "Origin not allowed"})
+                    return
                 self.send_response(204)
-                self.send_header("Access-Control-Allow-Origin", "*")
-                self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
-                self.send_header("Access-Control-Allow-Headers", "Content-Type")
+                self._send_cors_headers(allow_origin)
                 self.send_header("Content-Length", "0")
                 self.end_headers()
 
             def do_GET(self):
+                allow_origin = self._resolve_allowed_origin()
+                if allow_origin is None:
+                    self._send_json(403, {"ok": False, "error": "Origin not allowed"})
+                    return
                 path = self.path.split("?")[0]
                 if path == "/api/ping":
                     sync_info = bridge._get_sync_state() if bridge._get_sync_state else {}
@@ -74,14 +95,18 @@ class BridgeServer:
                         "sync_folder_name": str(sync_info.get("sync_folder_name") or ""),
                         "subscriber_hq": config.get_subscriber_hq(),
                         "latest_version": str(upd_info.get("latest_version") or ""),
-                    })
+                    }, allow_origin)
                     return
-                self._send_json(404, {"ok": False, "error": "Not found"})
+                self._send_json(404, {"ok": False, "error": "Not found"}, allow_origin)
 
             def do_POST(self):
+                allow_origin = self._resolve_allowed_origin()
+                if allow_origin is None:
+                    self._send_json(403, {"ok": False, "error": "Origin not allowed"})
+                    return
                 path = self.path.split("?")[0]
                 if path not in ("/api/download", "/api/sync"):
-                    self._send_json(404, {"ok": False, "error": "Not found"})
+                    self._send_json(404, {"ok": False, "error": "Not found"}, allow_origin)
                     return
 
                 try:
@@ -89,14 +114,14 @@ class BridgeServer:
                 except ValueError:
                     length = 0
                 if length <= 0 or length > 65536:
-                    self._send_json(400, {"ok": False, "error": "Invalid request body"})
+                    self._send_json(400, {"ok": False, "error": "Invalid request body"}, allow_origin)
                     return
 
                 try:
                     raw = self.rfile.read(length).decode("utf-8")
                     data = json.loads(raw)
                 except Exception:
-                    self._send_json(400, {"ok": False, "error": "Invalid JSON"})
+                    self._send_json(400, {"ok": False, "error": "Invalid JSON"}, allow_origin)
                     return
 
                 if path == "/api/sync":
@@ -105,12 +130,12 @@ class BridgeServer:
                         info = bridge._on_set_sync(enabled)
                     else:
                         info = {"sync_mode": enabled, "sync_folder": "", "sync_folder_name": ""}
-                    self._send_json(200, {"ok": True, **info})
+                    self._send_json(200, {"ok": True, **info}, allow_origin)
                     return
 
                 url = str((data or {}).get("url") or "").strip()
                 if not url or not downloader.is_valid_url(url):
-                    self._send_json(400, {"ok": False, "error": "Invalid track URL"})
+                    self._send_json(400, {"ok": False, "error": "Invalid track URL"}, allow_origin)
                     return
 
                 hq_raw = (data or {}).get("hq")
@@ -128,13 +153,13 @@ class BridgeServer:
                 except TypeError:
                     res = bridge._on_download(url)
                 except Exception as e:
-                    self._send_json(500, {"ok": False, "error": str(e) or "Internal error"})
+                    self._send_json(500, {"ok": False, "error": str(e) or "Internal error"}, allow_origin)
                     return
 
                 if res and res.get("ok"):
-                    self._send_json(200, res)
+                    self._send_json(200, res, allow_origin)
                 else:
-                    self._send_json(422, res or {"ok": False, "error": "Download failed"})
+                    self._send_json(422, res or {"ok": False, "error": "Download failed"}, allow_origin)
 
         try:
             self._server = ThreadingHTTPServer(
@@ -148,7 +173,7 @@ class BridgeServer:
 
         self._thread = threading.Thread(
             target=self._server.serve_forever,
-            name="firefox-bridge",
+            name="browser-bridge",
             daemon=True,
         )
         self._thread.start()

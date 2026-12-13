@@ -27,8 +27,8 @@ STRINGS: dict[str, dict[str, str]] = {
         "restr_unavailable": "недоступен",
         "err_unavailable_label": " (лейбл: {label})",
         "err_unavailable": (
-            "Трек {reason} на SoundCloud{by}, а точное совпадение "
-            "на YouTube (по названию и длительности) не найдено."
+            "Трек {reason} на SoundCloud{by}, а точное совпадение (по названию и длительности) "
+            "не найдено ни на YouTube, ни на открытых площадках (Audius / Bandcamp / Hearthis / Dailymotion / Rutube)."
         ),
         "err_404": "Трек не найден: он удалён, скрыт автором или ссылка неверная.",
         "err_network": "Нет соединения с интернетом или сайт не отвечает. Попробуйте ещё раз.",
@@ -58,7 +58,7 @@ STRINGS: dict[str, dict[str, str]] = {
         "dl_writing_sc_tags": "Запись тегов и обложки SoundCloud…",
         "dl_searching_yt": "🔒 Трек {reason} → ищу на YouTube: {artist} - {title}…",
         "dl_found_yt": "Найдено на YouTube (разница {diff:.1f} сек) → скачиваю…",
-        "dl_searching_alt": "Ищу открытую копию на альтернативных площадках (SoundCloud / Bandcamp / Dailymotion)…",
+        "dl_searching_alt": "Ищу открытую копию без геоблоков (Audius / SoundCloud / Bandcamp / Hearthis.at / Dailymotion / Rutube)…",
         "dl_found_alt": "Найдено на {provider} (разница {diff:.1f} сек) → скачиваю…",
         "dl_yt_cookies_retry": "YouTube запросил авторизацию → пробую сессию браузера ({browser})…",
         "dl_yt_resolving": "YouTube: получаю информацию…",
@@ -66,7 +66,7 @@ STRINGS: dict[str, dict[str, str]] = {
         "dl_playlist_loading": "Загружаю список треков плейлиста/сета…",
 
         # Шапка, самообновление и карточка ввода (ui.py)
-        "bridge_online": "● Мост Firefox :{port}",
+        "bridge_online": "● Мост браузера :{port}",
         "bridge_offline": "○ Мост выключен",
         "btn_check_update": "↻ Обновить",
         "btn_checking_update": "Проверка…",
@@ -102,14 +102,14 @@ STRINGS: dict[str, dict[str, str]] = {
         "msg_key_musical": "Отображение тональностей: привычные музыкальные ноты (Am, E, C…)",
         "hq_btn_on": "✦ HQ: ВКЛ",
         "hq_btn_off": "✦ HQ: ВЫКЛ",
-        "msg_hq_enabled": "HQ режим включён: используется сессия браузера (SC Go+ / YT Premium)",
+        "msg_hq_enabled": "HQ режим включён: сессия браузера (SC Go+ / YT Premium / Яндекс Плюс)",
         "msg_hq_disabled": "HQ режим выключен (стандартное качество)",
         "save_to": "Сохранять в:  {path}",
-        "save_to_sync": "🔗 Единая папка (Desktop + Firefox):  {path}",
+        "save_to_sync": "🔗 Единая папка (Desktop + Браузер):  {path}",
         "sync_btn_off": "🔗 Единая: ВЫКЛ",
         "sync_btn_on": "🔗 Единая: ВКЛ",
         "sync_pick_btn": "📂 Сменить",
-        "dlg_choose_sync_folder": "Выберите единую папку для сохранения треков (Desktop + Firefox)",
+        "dlg_choose_sync_folder": "Выберите единую папку для сохранения треков (Desktop + Браузер)",
         "msg_sync_enabled": "Режим единой папки включён: {path}",
         "msg_sync_disabled": "Режим единой папки выключен (обычное сохранение)",
         "yt_cookies_prefix": "YT: {mode}",
@@ -127,7 +127,7 @@ STRINGS: dict[str, dict[str, str]] = {
         "tab_blacklist": "Чёрный список",
         "tab_guide": "Гайд",
         "tab_about": "О программе",
-        "guide_title": "📖 Гайд по использованию SC Downloader (Desktop + Firefox)",
+        "guide_title": "📖 Гайд по использованию SC Downloader (Desktop + Браузер)",
         "guide_title_short": "📖 Гайд SC Downloader",
         "btn_open_dl_folder": "📂 Открыть папку",
         "btn_toggle_notes": "🗒 DJ-заметки",
@@ -140,6 +140,7 @@ STRINGS: dict[str, dict[str, str]] = {
         "act_sel_none": "Выберите трек или папку",
         "act_sel_tracks": "Выбрано треков: {count}",
         "act_play": "▶ В мини-плеер",
+        "act_bpm_key": "🎵 BPM и тон…",
         "tb_new_folder": "➕ Новая папка",
         "tb_rename": "✏ Переименовать",
         "tb_move": "📂 Переместить",
@@ -175,9 +176,9 @@ STRINGS: dict[str, dict[str, str]] = {
         "tip_download_wav": "Быстро скачать ссылку сразу в несжатом студийном формате .WAV",
         "tip_bpm_toggle": "Включить или выключить автоопределение темпа (BPM) и тональности при скачивании",
         "tip_key_notation": "Переключить вид тональностей: Камелот (8A, 12B) ⇄ классические ноты (Am, E, C)",
-        "tip_hq_toggle": "Повышенное качество для подписчиков SoundCloud Go+ и YouTube Premium через сессию браузера",
+        "tip_hq_toggle": "Повышенное качество для подписчиков SoundCloud Go+, YouTube Premium и Яндекс Плюс через сессию браузера",
         "tip_yt_cookies": "Выбор браузера для авторизации на YouTube (рекомендуется Firefox)",
-        "tip_sync_toggle": "Единая папка сохранения для Desktop-приложения и расширения Firefox",
+        "tip_sync_toggle": "Единая папка сохранения для Desktop-приложения и браузерного расширения (Firefox / Chrome)",
         "tip_sync_pick": "Выбрать путь к единой общей папке для треков",
         "tip_open_dl_folder": "Открыть текущую папку скачанных треков в Проводнике Windows",
         "tip_toggle_notes": "Показать или скрыть правую панель стикеров DJ-заметок",
@@ -185,6 +186,7 @@ STRINGS: dict[str, dict[str, str]] = {
         "tip_refresh_lib": "Пересканировать папки и обновить список треков с диска",
         "tip_change_root": "Изменить главную корневую папку музыкальной библиотеки",
         "tip_play_mini": "Запустить выбранный трек во встроенном мини-плеере снизу",
+        "tip_bpm_key_edit": "Пересчитать BPM и тональность новым DSP-движком или задать вручную",
         "tip_move": "Переместить выбранные треки или папку в другую папку библиотеки",
         "tip_rename": "Переименовать выбранный файл трека или папку",
         "tip_delete": "Безопасно удалить выбранные треки или папку в Корзину Windows",
@@ -216,6 +218,10 @@ STRINGS: dict[str, dict[str, str]] = {
         "tip_cover_open": "Открыть обложку крупно (Esc или клик вне обложки — закрыть)",
         "cover_viewer_close": "Закрыть",
         "ctx_open_cover": "🖼 Открыть обложку",
+        "ctx_open_source": "🌐 Открыть источник трека ↗",
+        "ctx_open_source_named": "🌐 Открыть источник ({provider}) ↗",
+        "ctx_open_origin_named": "🔗 Исходная ссылка ({provider}) ↗",
+        "msg_source_not_found": "Ссылка на источник для этого файла не найдена в истории или тегах",
         "tip_logs_btn": "Открыть диагностический журнал работы приложения (Логи)",
         "tip_logs_back": "Вернуться назад",
         "msg_hist_file_missing": "Аудиофайл не найден на диске — нажмите «Скачать повторно»",
@@ -248,6 +254,21 @@ STRINGS: dict[str, dict[str, str]] = {
         "ctx_open_ext": "↗ Открыть во внешнем плеере",
         "ctx_open_track_folder": "📂 Открыть папку с треком",
         "ctx_add_to_note": "🗒 В DJ-заметки",
+        "ctx_bpm_key": "🎵 BPM и тональность…",
+        "bpm_dlg_title": "Анализ и правка BPM / Тональности",
+        "bpm_dlg_batch_sub": "Выбрано треков: {count}",
+        "bpm_dlg_auto_btn": "⚡ Пересчитать авто (DSP-движок)",
+        "bpm_dlg_auto_batch_btn": "⚡ Авто-пересчёт для всех ({count} шт.)",
+        "bpm_dlg_analyzing": "⏳ Анализ аудио…",
+        "bpm_dlg_exact_hint": "Точный темп DSP: {bpm:.2f} BPM  ·  Тон: {cam} ({mus})",
+        "bpm_dlg_lbl_bpm": "Темп (BPM):",
+        "bpm_dlg_lbl_key": "Тональность (Камелот · Нота):",
+        "bpm_dlg_batch_hint": "Для пакетной ручной замены заполните нужное поле (пустое поле не перезаписывается).",
+        "bpm_dlg_save": "💾 Сохранить в теги",
+        "bpm_invalid_value": "Введите корректный BPM от 30 до 300",
+        "msg_bpm_key_saved": "✓ Обновлены BPM/Key: {info}",
+        "msg_bpm_batch_progress": "🎵 Анализ BPM/Key ({done}/{total}): {name}…",
+        "msg_bpm_batch_done": "✓ Пересчитаны BPM и тональность для треков: {count}",
         "ctx_move_to": "📂 Переместить в…",
         "ctx_rename": "✏ Переименовать",
         "ctx_delete": "🗑 Удалить в корзину",
@@ -294,7 +315,7 @@ STRINGS: dict[str, dict[str, str]] = {
         "about_desc": (
             "Современное приложение для скачивания треков и плейлистов SoundCloud и YouTube "
             "в форматах MP3 320 kbps, WAV, AIFF и FLAC с автоопределением BPM и Camelot Key, "
-            "встроенным мини-плеером со звуковой волной, DJ-заметками и мостом Firefox."
+            "встроенным мини-плеером со звуковой волной, DJ-заметками и мостом для браузеров (Firefox / Chrome)."
         ),
         "about_author": "Автор: Van-Dokku",
         "about_github_btn": "GitHub Releases ↗",
@@ -418,6 +439,11 @@ STRINGS: dict[str, dict[str, str]] = {
             "({url}, разница длительности {diff:.1f} сек), теги и обложка — с SoundCloud"
         ),
         "done_alt_fallback_shown": "✓ Готово (SC → {provider}): {name}",
+        "done_yt_alt_fallback_note": (
+            "Видео недоступно на YouTube → звук скачан с {provider} "
+            "({url}, разница длительности {diff:.1f} сек)"
+        ),
+        "done_yt_alt_fallback_shown": "✓ Готово (YT → {provider}): {name}",
         "done_yt_sc_note": "Скачано с YouTube, обложка и теги — с SoundCloud",
         "done_yt_note": "Скачано с YouTube",
         "done_yt_shown": "✓ Готово (YouTube): {name}",
@@ -444,8 +470,8 @@ STRINGS: dict[str, dict[str, str]] = {
         "restr_unavailable": "unavailable",
         "err_unavailable_label": " (label: {label})",
         "err_unavailable": (
-            "Track is {reason} on SoundCloud{by}, and no matching copy "
-            "(by title and duration) was found on YouTube."
+            "Track is {reason} on SoundCloud{by}, and no matching copy (by title and duration) "
+            "was found on YouTube or open sources (Audius / Bandcamp / Hearthis / Dailymotion / Rutube)."
         ),
         "err_404": "Track not found: removed, private, or invalid URL.",
         "err_network": "No internet connection or server is unreachable. Please try again.",
@@ -475,7 +501,7 @@ STRINGS: dict[str, dict[str, str]] = {
         "dl_writing_sc_tags": "Writing SoundCloud tags & cover art…",
         "dl_searching_yt": "🔒 Track {reason} → searching YouTube: {artist} - {title}…",
         "dl_found_yt": "Found on YouTube ({diff:.1f}s diff) → downloading…",
-        "dl_searching_alt": "Searching alternative open sources (SoundCloud / Bandcamp / Dailymotion)…",
+        "dl_searching_alt": "Searching geo-free open sources (Audius / SoundCloud / Bandcamp / Hearthis.at / Dailymotion / Rutube)…",
         "dl_found_alt": "Found on {provider} ({diff:.1f}s diff) → downloading…",
         "dl_yt_cookies_retry": "YouTube requested sign-in → retrying with {browser} session…",
         "dl_yt_resolving": "YouTube: fetching video info…",
@@ -483,7 +509,7 @@ STRINGS: dict[str, dict[str, str]] = {
         "dl_playlist_loading": "Fetching playlist / set tracks…",
 
         # Header, self-updater & hero card (ui.py)
-        "bridge_online": "● Firefox Bridge :{port}",
+        "bridge_online": "● Browser Bridge :{port}",
         "bridge_offline": "○ Bridge offline",
         "btn_check_update": "↻ Update",
         "btn_checking_update": "Checking…",
@@ -519,14 +545,14 @@ STRINGS: dict[str, dict[str, str]] = {
         "msg_key_musical": "Key display mode: Standard Musical Keys (Am, E, C…)",
         "hq_btn_on": "✦ HQ: ON",
         "hq_btn_off": "✦ HQ: OFF",
-        "msg_hq_enabled": "HQ mode enabled: using browser session (SC Go+ / YT Premium)",
+        "msg_hq_enabled": "HQ mode enabled: using browser session (SC Go+ / YT Premium / Yandex Plus)",
         "msg_hq_disabled": "HQ mode disabled (standard quality)",
         "save_to": "Save to:  {path}",
-        "save_to_sync": "🔗 Sync folder (Desktop + Firefox):  {path}",
+        "save_to_sync": "🔗 Sync folder (Desktop + Browser):  {path}",
         "sync_btn_off": "🔗 Sync: OFF",
         "sync_btn_on": "🔗 Sync: ON",
         "sync_pick_btn": "📂 Change",
-        "dlg_choose_sync_folder": "Choose shared sync folder for tracks (Desktop + Firefox)",
+        "dlg_choose_sync_folder": "Choose shared sync folder for tracks (Desktop + Browser)",
         "msg_sync_enabled": "Sync folder enabled: {path}",
         "msg_sync_disabled": "Sync folder disabled (standard folders restored)",
         "yt_cookies_prefix": "YT: {mode}",
@@ -544,7 +570,7 @@ STRINGS: dict[str, dict[str, str]] = {
         "tab_blacklist": "Blacklist",
         "tab_guide": "Guide",
         "tab_about": "About",
-        "guide_title": "📖 SC Downloader User Guide (Desktop + Firefox)",
+        "guide_title": "📖 SC Downloader User Guide (Desktop + Browser)",
         "guide_title_short": "📖 SC Downloader Guide",
         "btn_open_dl_folder": "📂 Open Folder",
         "btn_toggle_notes": "🗒 DJ Notes",
@@ -557,6 +583,7 @@ STRINGS: dict[str, dict[str, str]] = {
         "act_sel_none": "Select a track or folder",
         "act_sel_tracks": "Selected tracks: {count}",
         "act_play": "▶ Mini-Player",
+        "act_bpm_key": "🎵 BPM & Key…",
         "tb_new_folder": "➕ New folder",
         "tb_rename": "✏ Rename",
         "tb_move": "📂 Move",
@@ -592,9 +619,9 @@ STRINGS: dict[str, dict[str, str]] = {
         "tip_download_wav": "One-click download directly as uncompressed studio .WAV",
         "tip_bpm_toggle": "Toggle automatic BPM & musical key detection on download",
         "tip_key_notation": "Switch key display between Camelot Wheel (8A, 12B) and standard musical keys (Am, E, C)",
-        "tip_hq_toggle": "Subscriber High Quality mode (SC Go+ / YT Premium) using browser session",
+        "tip_hq_toggle": "Subscriber High Quality mode (SC Go+ / YT Premium / Yandex Plus) using browser session",
         "tip_yt_cookies": "Select browser cookies source for YouTube authentication (Firefox recommended)",
-        "tip_sync_toggle": "Use one shared download folder for both Desktop app and Firefox extension",
+        "tip_sync_toggle": "Use one shared download folder for Desktop app and browser extension (Firefox / Chrome)",
         "tip_sync_pick": "Choose the shared sync folder path",
         "tip_open_dl_folder": "Open the current download folder in Windows Explorer",
         "tip_toggle_notes": "Show or hide the DJ Sticky Notes right panel",
@@ -602,6 +629,7 @@ STRINGS: dict[str, dict[str, str]] = {
         "tip_refresh_lib": "Rescan library folders and refresh the track list from disk",
         "tip_change_root": "Change the root music library directory",
         "tip_play_mini": "Load and play the selected track in the bottom Mini-Player",
+        "tip_bpm_key_edit": "Re-analyze BPM & Key with the pro DSP engine or override manually",
         "tip_move": "Move selected track(s) or folder into another library folder",
         "tip_rename": "Rename the selected track file or folder",
         "tip_delete": "Move selected track(s) or folder safely to the Recycle Bin",
@@ -633,6 +661,10 @@ STRINGS: dict[str, dict[str, str]] = {
         "tip_cover_open": "Open large cover art (Esc or click outside to close)",
         "cover_viewer_close": "Close",
         "ctx_open_cover": "🖼 Open cover art",
+        "ctx_open_source": "🌐 Open track source ↗",
+        "ctx_open_source_named": "🌐 Open source ({provider}) ↗",
+        "ctx_open_origin_named": "🔗 Original link ({provider}) ↗",
+        "msg_source_not_found": "Source URL was not found for this file in history or tags",
         "tip_logs_btn": "Open background application activity log",
         "tip_logs_back": "Go back",
         "msg_hist_file_missing": "Audio file not found on disk — click “Redownload”",
@@ -665,6 +697,21 @@ STRINGS: dict[str, dict[str, str]] = {
         "ctx_open_ext": "↗ Open in external player",
         "ctx_open_track_folder": "📂 Open track folder",
         "ctx_add_to_note": "🗒 Add to DJ Notes",
+        "ctx_bpm_key": "🎵 BPM & Key…",
+        "bpm_dlg_title": "BPM & Key Analyzer / Override",
+        "bpm_dlg_batch_sub": "Selected tracks: {count}",
+        "bpm_dlg_auto_btn": "⚡ Auto Re-Analyze (DSP Engine)",
+        "bpm_dlg_auto_batch_btn": "⚡ Auto Re-Analyze All ({count})",
+        "bpm_dlg_analyzing": "⏳ Analyzing audio…",
+        "bpm_dlg_exact_hint": "Exact DSP tempo: {bpm:.2f} BPM  ·  Key: {cam} ({mus})",
+        "bpm_dlg_lbl_bpm": "Tempo (BPM):",
+        "bpm_dlg_lbl_key": "Musical Key (Camelot · Note):",
+        "bpm_dlg_batch_hint": "For manual batch override, fill in a field (blank fields are kept unchanged).",
+        "bpm_dlg_save": "💾 Save to Tags",
+        "bpm_invalid_value": "Enter a valid BPM between 30 and 300",
+        "msg_bpm_key_saved": "✓ Updated BPM/Key: {info}",
+        "msg_bpm_batch_progress": "🎵 Analyzing BPM/Key ({done}/{total}): {name}…",
+        "msg_bpm_batch_done": "✓ Re-analyzed BPM & Key for {count} track(s)",
         "ctx_move_to": "📂 Move to…",
         "ctx_rename": "✏ Rename",
         "ctx_delete": "🗑 Move to Recycle Bin",
@@ -710,7 +757,7 @@ STRINGS: dict[str, dict[str, str]] = {
         "about_desc": (
             "Modern SoundCloud & YouTube track and playlist downloader supporting "
             "MP3 320 kbps, WAV, AIFF & FLAC with automatic BPM & Camelot Key detection, "
-            "built-in waveform Mini-Player, DJ Sticky Notes, and Firefox bridge."
+            "built-in waveform Mini-Player, DJ Sticky Notes, and browser bridge (Firefox / Chrome)."
         ),
         "about_author": "Author: Van-Dokku",
         "about_github_btn": "GitHub Releases ↗",
@@ -834,6 +881,11 @@ STRINGS: dict[str, dict[str, str]] = {
             "({url}, {diff:.1f}s duration diff), ID3 tags & cover art from SoundCloud"
         ),
         "done_alt_fallback_shown": "✓ Done (SC → {provider}): {name}",
+        "done_yt_alt_fallback_note": (
+            "Video unavailable on YouTube → audio downloaded from {provider} "
+            "({url}, {diff:.1f}s duration diff)"
+        ),
+        "done_yt_alt_fallback_shown": "✓ Done (YT → {provider}): {name}",
         "done_yt_sc_note": "Downloaded from YouTube, cover art & ID3 tags from SoundCloud",
         "done_yt_note": "Downloaded from YouTube",
         "done_yt_shown": "✓ Done (YouTube): {name}",

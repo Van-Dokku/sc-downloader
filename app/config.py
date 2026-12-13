@@ -12,7 +12,7 @@ import sys
 from pathlib import Path
 
 APP_NAME = "SC Downloader"
-APP_VERSION = "1.8"
+APP_VERSION = "1.9.1"
 BRIDGE_HOST = "127.0.0.1"
 BRIDGE_PORT = 17891
 YT_COOKIES_MODES = ("auto", "firefox", "chrome", "edge", "brave", "off")

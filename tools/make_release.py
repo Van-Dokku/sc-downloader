@@ -24,7 +24,7 @@ OUT_DIR = ROOT / "release"
 TOP = "SC Downloader"
 
 # Что из проекта кладём в source/ (без .venv, build, dist и тяжёлого ffmpeg.exe)
-SOURCE_ITEMS = ["app", "tools", "main.py", "requirements.txt", "setup_dev.bat", "run.bat",
+SOURCE_ITEMS = ["app", "tools", "main.py", "SCDownloader.spec", "requirements.txt", "setup_dev.bat", "run.bat",
                 "build.bat", "icon.ico", "logo.png", "README.md", "LICENSE", ".gitignore"]
 
 

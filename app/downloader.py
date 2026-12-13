@@ -36,22 +36,42 @@ downloader.py — «мотор» приложения: получает ссыл
 Важно: защищённые (зашифрованные DRM) потоки этот код никогда не скачивает и не расшифровывает.
 Для таких треков используется только поиск открытой версии на YouTube.
 """
+import contextlib
+import errno
 import json
 import os
 import re
+import shutil
 import subprocess
+import tempfile
 import threading
 import time
 import urllib.parse
 import urllib.request
 from concurrent.futures import Future, ThreadPoolExecutor
 from pathlib import Path
-from typing import Callable
+from typing import Callable, Iterator
 
 import yt_dlp
+from mutagen import File as MutagenFile
 from mutagen.aiff import AIFF
 from mutagen.flac import FLAC, Picture
-from mutagen.id3 import APIC, ID3, ID3NoHeaderError, TALB, TBPM, TCON, TDRC, TIT2, TKEY, TPE1, TPUB, TSRC
+from mutagen.id3 import (
+    APIC,
+    ID3,
+    ID3NoHeaderError,
+    TALB,
+    TBPM,
+    TCON,
+    TDRC,
+    TIT2,
+    TKEY,
+    TPE1,
+    TPUB,
+    TSRC,
+    TXXX,
+    WOAS,
+)
 from mutagen.wave import WAVE
 
 from . import audio_analysis, blacklist, config, logger
@@ -68,7 +88,8 @@ ProgressCallback = Callable[[float, str], None]
 # ════════════════════════════════════════════════════════════════════════════
 FRAGMENT_THREADS = 8        # сколько кусочков HLS-потока качать одновременно
 MP3_BITRATE = "320"         # битрейт итогового MP3 в kbps (CBR — постоянный битрейт)
-MAX_DURATION_DIFF = 15.0    # макс. разница длительности (сек), чтобы считать треки «одинаковыми»
+MAX_DURATION_DIFF = 8.0     # строгий допуск длительности (сек), отсекающий клипы со вставками и концерты
+ALT_MAX_DURATION_DIFF = 4.0 # ещё более строгий допуск для альтернативных площадок (SC-копии, Bandcamp, DM)
 HTTP_TIMEOUT = 10           # таймаут простых HTTP-запросов (сек)
 _HEADERS = {"User-Agent": "Mozilla/5.0"}  # представляемся браузером при простых запросах
 
@@ -80,31 +101,68 @@ _ALNUM_SPLIT_RE = re.compile(r"[a-zа-яё]+|\d+", re.I)         # разбие�
 _NON_ALNUM_RE = re.compile(r"[^0-9a-zа-яё]+", re.I)
 _BAD_FILENAME_CHARS = re.compile(r'[<>:"/\\|?*\x00-\x1f]')    # символы, запрещённые в Windows
 
-# Двусторонние маркеры версий: оригинал не должен путаться с ремиксом/VIP/лайвом и наоборот
+# Двусторонние маркеры версий: оригинал не должен путаться с ремиксом/VIP/лайвом/эдитом и наоборот
 _SYMMETRIC_VARIANTS = {
     "remix", "vip", "bootleg", "flip", "mashup",
-    "instrumental", "acapella", "live", "nightcore", "slowed", "sped", "cover",
+    "instrumental", "acapella", "live", "concert", "acoustic",
+    "nightcore", "daycore", "slowed", "sped", "cover",
+    "edit", "rework", "remake", "dub", "extended", "radio", "demo",
+    "orchestral", "symphonic", "piano", "guitar", "lofi",
+    # Русскоязычные эквиваленты для Rutube / Яндекс Музыки / YouTube
+    "ремикс", "бутлег", "мэшап", "инструментал", "минус", "минусовка",
+    "акапелла", "лайв", "концерт", "акустика", "кавер", "эдит", "демо",
 }
-# Односторонний «шум» перезаливов на YouTube (отсекаем, если этого нет в оригинале)
+# Односторонний «шум» лайвов, переводов, реакций и трибьютов (отсекаем, если нет в оригинале)
 _ONEWAY_BAD_VARIANTS = {
-    "karaoke", "reverb", "8d", "reaction", "tutorial", "teaser", "snippet", "preview",
+    "karaoke", "reverb", "8d", "16d", "3d", "spatial", "boosted", "earrape",
+    "reaction", "review", "tutorial", "lesson", "tabs", "chords",
+    "teaser", "trailer", "snippet", "preview", "leak", "parody", "tribute", "ringtone",
+    "shorts", "compilation", "megamix", "medley", "gameplay", "amv", "gmv",
+    "boiler", "festival", "coachella", "tomorrowland", "glastonbury", "lollapalooza",
+    "tinydesk", "kexp", "freestyle", "cypher", "rehearsal", "fancam", "crowd",
+    "tour", "session", "sessions", "performance", "b2b",
+    "originally", "performed",
+    # Русскоязычные маркеры переводов, субтитров, каверов и перезаливов
+    "караоке", "перевод", "субтитры", "субтитрами", "озвучка",
+    "реакция", "обзор", "разбор", "урок", "аккорды", "табы",
+    "тизер", "трейлер", "сниппет", "превью", "пародия", "трибьют", "рингтон",
+    "шортс", "сборник", "мегамикс", "геймплей", "фестиваль", "репетиция", "фанкам",
 }
+_LIVE_OR_SET_RE = re.compile(
+    r"(?:\blive\s+(?:at|in|from|on|@)\b|\bdj\s*set\b|\bfull\s*set\b|\blive\s*set\b|"
+    r"\bradio\s*rip\b|\btiny\s*desk\b|\bboiler\s*room\b|\bbass\s*boosted\b)",
+    re.I,
+)
+_MUSIC_VIDEO_RE = re.compile(
+    r"(?:\bofficial\s+music\s+video\b|\bmusic\s+video\b|\bofficial\s+video\b|[\(\[]\s*m/?v\s*[\)\]])",
+    re.I,
+)
+_OFFICIAL_AUDIO_RE = re.compile(
+    r"(?:\bofficial\s+audio\b|[\(\[]\s*audio\s*[\)\]]|\bprovided\s+to\s+youtube\s+by\b)",
+    re.I,
+)
 _STOP_WORDS = {"feat", "ft", "prod", "by"}
+_SAFE_CAND_EXTRA_TOKENS = {
+    "official", "audio", "music", "video", "hd", "hq", "4k", "mv",
+    "lyrics", "lyric", "visualizer", "original", "mix", "remastered", "remaster",
+    "explicit", "clean", "topic", "auto", "generated",
+}
 
 # «Мусор» в названиях треков на YouTube и SoundCloud: (Official Audio), (Original Mix), [FREE DL] и т.п.
+# ВАЖНО: Extended Mix и Radio Edit НЕ вырезаются, чтобы не путать разные по хронометражу версии!
 _TITLE_NOISE_RE = re.compile(
     r"\s*[\(\[]\s*(?:"
     r"official\s*(?:music\s*)?(?:video|audio|visualizer|lyric\s*video|stream)?|"
     r"lyrics?|lyric\s*video|audio|video|visualizer|hd|hq|4k|mv|"
-    r"original\s*mix|extended\s*mix|radio\s*edit|"
+    r"original\s*mix|"
     r"out\s*now[^\)\]]*|free\s*(?:dl|download)[^\)\]]*|premiere|"
     r"prod\.?\s*(?:by\s*)?[^\)\]]*"
     r")\s*[\)\]]",
     re.I,
 )
-_TRAILING_PROD_RE = re.compile(r"\s+(?:prod\.?\s+by|prod\.)\s+.+$", re.I)
+_TRAILING_PROD_RE = re.compile(r"\s+\b(?:prod\.?\s+by|prod\.)\s+.+$", re.I)
 _FEAT_RE = re.compile(
-    r"\s*(?:[\(\[]\s*(?:feat\.?|ft\.?|featuring|with)\s+[^\)\]]+[\)\]]|(?:feat\.?|ft\.?|featuring)\s+.+)$",
+    r"\s*(?:[\(\[]\s*\b(?:feat|ft|featuring|with)\b\.?\s+[^\)\]]+[\)\]]|\b(?:feat|ft|featuring)\b\.?\s+.+)$",
     re.I,
 )
 
@@ -244,17 +302,74 @@ def _safe_stem(text: str, fallback: str = "track") -> str:
     return text[:150] or fallback
 
 
+def _normalize_youtube_url(url: str) -> str:
+    """
+    Очищает ссылку на одиночное видео YouTube от хвостов автомиксов/радио (`&list=RD...`, `&start_radio=1`),
+    из-за которых `extract_info(process=False)` возвращал `title=None` и терял название трека.
+    Ссылки на полноценные страницы плейлистов (`/playlist?list=...`) не изменяет.
+    """
+    u = (url or "").strip()
+    if not is_youtube_url(u) or is_playlist_url(u):
+        return u
+    try:
+        sp = urllib.parse.urlsplit(u)
+        host = (sp.netloc or "").lower()
+        path = sp.path or ""
+        if "youtu.be" in host:
+            vid = path.strip("/").split("/")[0]
+            if vid:
+                return f"https://www.youtube.com/watch?v={vid}"
+        if path.lower() == "/watch":
+            qs = urllib.parse.parse_qs(sp.query)
+            vid = (qs.get("v") or [""])[0].strip()
+            if vid:
+                return f"https://www.youtube.com/watch?v={vid}"
+        if path.lower().startswith("/shorts/"):
+            vid = path.split("/shorts/", 1)[1].strip("/").split("/")[0]
+            if vid:
+                return f"https://www.youtube.com/watch?v={vid}"
+    except Exception:
+        pass
+    return u
+
+
 def _is_yt_auth_error(e: Exception) -> bool:
-    """Проверяет, является ли ошибка yt-dlp запросом авторизации YouTube ('confirm you're not a bot')."""
+    """Проверяет, требует ли ошибка yt-dlp повторной попытки с cookies браузера или резервным клиентом."""
     low = re.sub(r"\x1b\[[0-9;]*m", "", str(e)).lower()
     return any(
         s in low
         for s in (
             "sign in to confirm",
+            "confirm your age",
+            "inappropriate",
             "not a bot",
             "cookies-from-browser",
             "login required",
             "authentication",
+            "http error 403",
+            "precondition check failed",
+            "requested format is not available",
+        )
+    )
+
+
+def _is_yt_network_or_block_error(e: Exception) -> bool:
+    """Определяет сетевой сбой / блокировку соединения с YouTube (когда подменять трек другой площадкой нельзя)."""
+    if _is_yt_auth_error(e):
+        return True
+    low = str(e or "").lower()
+    return any(
+        s in low
+        for s in (
+            "timed out",
+            "timeout",
+            "getaddrinfo",
+            "connection reset",
+            "connection aborted",
+            "network is unreachable",
+            "ssl",
+            "eof occurred",
+            "unable to download webpage",
         )
     )
 
@@ -265,12 +380,10 @@ def _yt_cookie_candidates() -> list[tuple[str]]:
     if mode == "off":
         return []
     if mode != "auto":
-        # Если выбран Chromium-браузер, но он заблокирован App-Bound Encryption в Windows —
-        # добавляем Firefox запасным кандидатом, чтобы загрузка не падала при открытом Firefox.
-        if mode in ("chrome", "edge", "brave"):
+        if mode in ("chrome", "edge", "brave", "opera", "vivaldi", "chromium"):
             return [(mode,), ("firefox",)]
         return [(mode,)]
-    order = ["firefox", "edge", "chrome", "brave"]
+    order = ["firefox", "edge", "chrome", "brave", "opera", "vivaldi", "chromium"]
     if _working_cookie_browser and _working_cookie_browser in order:
         order = [_working_cookie_browser] + [b for b in order if b != _working_cookie_browser]
     return [(b,) for b in order]
@@ -280,12 +393,14 @@ def _yt_run_with_cookies(
     fn: Callable[[tuple[str] | None], object],
     on_progress: ProgressCallback | None = None,
     prefer_cookies: bool = False,
+    alt_client_fn: Callable[[], object] | None = None,
 ):
     """
     Выполняет операцию yt-dlp.
     Если `prefer_cookies=True` (режим повышенного качества для подписчиков), сначала пробует
     сессию браузера для получения потоков YouTube Premium (774/141), а при неудаче откатывается
-    на гостевой запрос. Иначе — сначала без cookies, а при проверке на бота пробует браузер.
+    на гостевой запрос. Иначе — сначала без cookies, при проверке на бота/403 пробует браузеры,
+    а если cookies недоступны (DPAPI в Chrome) — резервный `player_client` YouTube без cookies.
     """
     global _working_cookie_browser
     candidates = _yt_cookie_candidates()
@@ -301,7 +416,14 @@ def _yt_run_with_cookies(
             except Exception as err:
                 _record_chromium_cookie_lock(err, spec[0])
                 continue
-        return fn(None)
+        try:
+            return fn(None)
+        except DownloadError:
+            raise
+        except Exception:
+            if alt_client_fn is not None:
+                return alt_client_fn()
+            raise
 
     try:
         return fn(None)
@@ -309,8 +431,6 @@ def _yt_run_with_cookies(
         raise
     except Exception as first_err:
         if not _is_yt_auth_error(first_err):
-            raise
-        if not candidates:
             raise
         last_err = first_err
         for spec in candidates:
@@ -326,6 +446,11 @@ def _yt_run_with_cookies(
                 _record_chromium_cookie_lock(err, spec[0])
                 last_err = err
                 continue
+        if alt_client_fn is not None:
+            try:
+                return alt_client_fn()
+            except Exception:
+                pass
         raise last_err
 
 
@@ -347,6 +472,14 @@ def _fetch_bytes(url: str) -> bytes | None:
     if not url:
         return None
     try:
+        from curl_cffi import requests as cffi_requests
+        resp = cffi_requests.get(url, impersonate="chrome", timeout=HTTP_TIMEOUT)
+        ctype = (resp.headers.get("content-type") or "").split(";")[0].strip().lower()
+        if resp.status_code == 200 and ctype in ("image/jpeg", "image/png", "image/jpg"):
+            return resp.content
+    except Exception:
+        pass
+    try:
         req = urllib.request.Request(url, headers=_HEADERS)
         with urllib.request.urlopen(req, timeout=HTTP_TIMEOUT) as resp:
             if resp.headers.get_content_type() in ("image/jpeg", "image/png"):
@@ -354,6 +487,70 @@ def _fetch_bytes(url: str) -> bytes | None:
     except Exception:
         pass
     return None
+
+
+def _http_get_json(url: str, headers: dict | None = None, timeout: float = 8.0):
+    """
+    Выполняет быстрый GET-запрос к публичному JSON API (с TLS-совместимостью через curl_cffi
+    и резервом на стандартный urllib). Если сервис вернул HTML/капчу или ошибку — возвращает None.
+    """
+    hdrs = {"Accept": "application/json", **(headers or {})}
+    try:
+        from curl_cffi import requests as cffi_requests
+        resp = cffi_requests.get(url, headers=hdrs, impersonate="chrome", timeout=timeout)
+        if resp.status_code != 200:
+            return None
+        text = (resp.text or "").lstrip()
+        if not text or text.startswith("<"):
+            return None
+        return json.loads(text)
+    except ImportError:
+        pass
+    except Exception:
+        return None
+
+    try:
+        req = urllib.request.Request(url, headers={**_HEADERS, **hdrs})
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            raw = resp.read().decode("utf-8", "ignore").lstrip()
+            if not raw or raw.startswith("<"):
+                return None
+            return json.loads(raw)
+    except Exception:
+        return None
+
+
+def _http_post_json(url: str, payload: dict, headers: dict | None = None, timeout: float = 8.0):
+    """Выполняет POST-запрос к публичному JSON API. При любом не-JSON ответе возвращает None."""
+    hdrs = {
+        "Accept": "application/json",
+        "Content-Type": "application/json",
+        **(headers or {}),
+    }
+    body_bytes = json.dumps(payload).encode("utf-8")
+    try:
+        from curl_cffi import requests as cffi_requests
+        resp = cffi_requests.post(url, data=body_bytes, headers=hdrs, impersonate="chrome", timeout=timeout)
+        if resp.status_code != 200:
+            return None
+        text = (resp.text or "").lstrip()
+        if not text or text.startswith("<"):
+            return None
+        return json.loads(text)
+    except ImportError:
+        pass
+    except Exception:
+        return None
+
+    try:
+        req = urllib.request.Request(url, data=body_bytes, headers={**_HEADERS, **hdrs}, method="POST")
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            raw = resp.read().decode("utf-8", "ignore").lstrip()
+            if not raw or raw.startswith("<"):
+                return None
+            return json.loads(raw)
+    except Exception:
+        return None
 
 
 def _quiet() -> dict:
@@ -393,6 +590,7 @@ def _get_sc_oauth_token(explicit_token: str | None = None) -> str:
     tok = (explicit_token or "").strip()
     if tok:
         return tok
+    global _sc_oauth_cache
     now = time.time()
     with _sc_oauth_lock:
         if _sc_oauth_cache[0] and (now - _sc_oauth_cache[1]) < _SC_OAUTH_TTL:
@@ -453,8 +651,9 @@ def _sc_call(
 
 
 def warmup() -> None:
-    """Вызывается при запуске приложения: заранее готовит доступ к API (в фоне)."""
+    """Вызывается при запуске приложения: заранее готовит доступ к API и чистит старые temp-папки (в фоне)."""
     _pool.submit(_sc_api)
+    _pool.submit(_cleanup_stale_staging_dirs)
 
 
 def _expand_short_link(url: str) -> str:
@@ -629,6 +828,13 @@ def apply_id3_tags(audio_path: Path, meta: dict, cover: bytes | None = None) -> 
                     flac_file[tag_name] = [val]
             if meta.get("label"):
                 flac_file["ORGANIZATION"] = [str(meta["label"]).strip()]
+            src_u = str(meta.get("source_url") or "").strip()
+            org_u = str(meta.get("origin_url") or "").strip()
+            if src_u:
+                flac_file["SOURCE_URL"] = [src_u]
+                flac_file["WEBSITE"] = [src_u]
+            if org_u:
+                flac_file["ORIGIN_URL"] = [org_u]
             if cover:
                 mime = "image/png" if cover[:4] == b"\x89PNG" else "image/jpeg"
                 pic = Picture()
@@ -682,6 +888,23 @@ def apply_id3_tags(audio_path: Path, meta: dict, cover: bytes | None = None) -> 
         if val:
             tags.delall(frame_cls.__name__)
             tags.add(frame_cls(encoding=3, text=val))
+
+    src_u = str(meta.get("source_url") or "").strip()
+    org_u = str(meta.get("origin_url") or "").strip()
+    if src_u or org_u:
+        kept_txxx = [
+            f for f in tags.getall("TXXX")
+            if getattr(f, "desc", "") not in ("SOURCE_URL", "ORIGIN_URL")
+        ]
+        tags.delall("TXXX")
+        for f in kept_txxx:
+            tags.add(f)
+        if src_u:
+            tags.add(TXXX(encoding=3, desc="SOURCE_URL", text=src_u))
+            tags.delall("WOAS")
+            tags.add(WOAS(url=src_u))
+        if org_u:
+            tags.add(TXXX(encoding=3, desc="ORIGIN_URL", text=org_u))
 
     if cover:
         mime = "image/png" if cover[:4] == b"\x89PNG" else "image/jpeg"
@@ -757,10 +980,96 @@ def _prepare_safe_stem(dest_dir: Path, stem: str, audio_format: str) -> str:
     return f"{stem} ({int(time.time()) % 10000})"
 
 
+def _cleanup_stale_staging_dirs(max_age_sec: float = 6 * 3600) -> None:
+    """Удаляет осиротевшие временные папки scdl_* в системном TEMP (если ПК ранее выключился аварийно)."""
+    try:
+        tmp_root = Path(tempfile.gettempdir())
+        now = time.time()
+        for entry in tmp_root.glob("scdl_*"):
+            try:
+                if entry.is_dir() and (now - entry.stat().st_mtime) > max_age_sec:
+                    shutil.rmtree(entry, ignore_errors=True)
+            except OSError:
+                continue
+    except Exception:
+        pass
+
+
+@contextlib.contextmanager
+def _isolated_staging_dir() -> Iterator[Path]:
+    """
+    Создаёт изолированную временную папку в системном %TEMP% для всех промежуточных файлов
+    yt-dlp и FFmpeg (.part, .part-Frag*, .ytdl, сырых контейнеров и .__conv__) и гарантированно
+    удаляет её в finally. В целевую папку музыки попадает только готовый финальный файл.
+    """
+    with tempfile.TemporaryDirectory(prefix="scdl_", ignore_cleanup_errors=True) as tmp_dir:
+        yield Path(tmp_dir)
+
+
+def _clear_dir_contents(folder: Path) -> None:
+    """Очищает содержимое временной папки перед повторной попыткой yt-dlp."""
+    try:
+        for item in folder.iterdir():
+            try:
+                if item.is_dir():
+                    shutil.rmtree(item, ignore_errors=True)
+                else:
+                    item.unlink(missing_ok=True)
+            except OSError:
+                continue
+    except OSError:
+        pass
+
+
+def _resolve_staged_file(staging_dir: Path, preferred: Path) -> Path:
+    """Находит готовый файл внутри staging_dir (игнорируя недокачанные .part и .ytdl)."""
+    if preferred.is_file():
+        return preferred
+    try:
+        candidates = [
+            p
+            for p in staging_dir.iterdir()
+            if p.is_file() and not p.name.endswith(".part") and not p.name.endswith(".ytdl")
+        ]
+        if candidates:
+            candidates.sort(key=lambda p: p.stat().st_mtime, reverse=True)
+            return candidates[0]
+    except OSError:
+        pass
+    return preferred
+
+
+def _atomic_move_file(src: Path, target: Path) -> Path:
+    """
+    Переносит файл из src в target. Корректно обрабатывает перемещение между разными
+    дисками Windows (WinError 17 / errno.EXDEV), используя copy2 + удаление исходника.
+    """
+    try:
+        return src.replace(target)
+    except PermissionError:
+        raise
+    except OSError as exc:
+        if getattr(exc, "winerror", None) != 17 and exc.errno != errno.EXDEV:
+            raise
+        if target.exists() and _is_file_locked(target):
+            raise PermissionError(str(target)) from exc
+        try:
+            shutil.copy2(src, target)
+        except BaseException:
+            target.unlink(missing_ok=True)
+            raise
+        try:
+            src.unlink(missing_ok=True)
+        except OSError:
+            pass
+        return target
+
+
 def _safe_replace_file(src: Path, dst: Path) -> Path:
     """
     Безопасно перемещает `src` в `dst`: сначала снимает блокировку мини-плеера,
-    делает несколько коротких попыток, а при внешней блокировке сохраняет под свободным именем.
+    делает несколько коротких попыток (включая кросс-дисковый перенос из %TEMP%),
+    а при внешней блокировке сохраняет под свободным именем.
     """
     if src == dst:
         return dst
@@ -768,7 +1077,7 @@ def _safe_replace_file(src: Path, dst: Path) -> Path:
     last_err: Exception | None = None
     for _ in range(5):
         try:
-            return src.replace(dst)
+            return _atomic_move_file(src, dst)
         except PermissionError as exc:
             last_err = exc
             _unlock_file(dst)
@@ -781,7 +1090,7 @@ def _safe_replace_file(src: Path, dst: Path) -> Path:
         alt = dst.with_name(f"{base_stem} ({idx}){suffix}")
         if not alt.exists() or not _is_file_locked(alt):
             try:
-                return src.replace(alt)
+                return _atomic_move_file(src, alt)
             except PermissionError:
                 continue
     if last_err is not None:
@@ -919,33 +1228,45 @@ def _make_hook(on_progress: ProgressCallback, prefix: str = "", audio_format: st
 
 
 def _download_opts(
-    dest_dir: Path,
+    work_dir: Path,
     name_template: str,
     on_progress: ProgressCallback,
     prefix: str = "",
     cookies_from_browser: tuple[str] | None = None,
     audio_format: str = "mp3",
     subscriber_hq: bool = False,
+    alt_player_client: bool = False,
+    format_override: str = "",
 ) -> dict:
     """
-    Настройки yt-dlp для скачивания одного трека.
+    Настройки yt-dlp для скачивания одного трека в изолированную рабочую папку `work_dir`.
     Поддерживает форматы 'mp3' (320 kbps CBR), 'wav', 'aiff' и 'flac',
-    а также приоритет HQ-потоков для подписчиков (774/141/bestaudio).
+    приоритет HQ-потоков для подписчиков (774/141/bestaudio), ретраи HLS-фрагментов и защиту от зависания сокета.
     """
     codec = _yt_codec_for_format(audio_format)
     pp: dict = {"key": "FFmpegExtractAudio", "preferredcodec": codec}
     if codec == "mp3":
         pp["preferredquality"] = MP3_BITRATE
 
-    fmt = "774/141/bestaudio[abr>=200]/bestaudio/best" if subscriber_hq else "bestaudio/best"
+    if format_override:
+        fmt = format_override
+    elif subscriber_hq:
+        fmt = "774/141/bestaudio[abr>=200]/bestaudio/best"
+    else:
+        fmt = "bestaudio/best"
     opts = {
         **_quiet(),
         "format": fmt,
-        "outtmpl": str(dest_dir / f"{name_template}.%(ext)s"),
+        "paths": {"home": str(work_dir), "temp": str(work_dir)},
+        "outtmpl": f"{name_template}.%(ext)s",
         "noplaylist": True,
         "keepvideo": False,                                      # не оставлять сырые .webm/.m4a/.opus
         "overwrites": True,                                      # повторная загрузка заменяет файл
         "concurrent_fragment_downloads": FRAGMENT_THREADS,       # ← главное ускорение для HLS
+        "retries": 5,                                            # повторы HTTP-запросов основного потока
+        "fragment_retries": 8,                                   # повторы отдельных HLS/DASH фрагментов
+        "file_access_retries": 5,                                # защита от блокировки .part антивирусом Windows
+        "socket_timeout": 20,                                    # не зависать навечно на одном сегменте
         "http_chunk_size": 10 * 1024 * 1024,                     # большие файлы — кусками по 10 МБ
         "ffmpeg_location": str(ffmpeg_dir()),
         "progress_hooks": [_make_hook(on_progress, prefix, audio_format)],
@@ -953,6 +1274,8 @@ def _download_opts(
     }
     if cookies_from_browser:
         opts["cookiesfrombrowser"] = cookies_from_browser
+    if alt_player_client:
+        opts["extractor_args"] = {"youtube": {"player_client": ["tv_embedded", "mweb", "default"]}}
     return opts
 
 
@@ -991,12 +1314,29 @@ def _describe_source_stream(
     if not src_desc and isinstance(result, dict):
         req = (result.get("requested_downloads") or [{}])[0] if result.get("requested_downloads") else {}
         acodec = str(req.get("acodec") or result.get("acodec") or "").lower()
+        vcodec = str(req.get("vcodec") or result.get("vcodec") or "none").lower()
+        has_video = bool(vcodec and vcodec != "none")
         ext_raw = str(req.get("ext") or result.get("ext") or "").lower()
-        abr_raw = req.get("abr") or result.get("abr") or req.get("tbr") or result.get("tbr") or 0
+        abr_raw = req.get("abr") or result.get("abr") or (
+            0 if has_video else (req.get("tbr") or result.get("tbr") or 0)
+        )
         try:
             abr = int(round(float(abr_raw)))
         except (TypeError, ValueError):
             abr = 0
+
+        if abr <= 0 and not has_video:
+            fsize = req.get("filesize") or result.get("filesize") or (
+                (req.get("http_headers") or {}).get("Content-Length")
+            ) or ((result.get("http_headers") or {}).get("Content-Length"))
+            dur_s = float(result.get("duration") or 0)
+            try:
+                if fsize and dur_s > 0:
+                    est = int(round((float(fsize) * 8.0) / dur_s / 1000.0))
+                    if 32 <= est <= 1600:
+                        abr = 320 if 305 <= est <= 335 else est
+            except (TypeError, ValueError):
+                pass
 
         if "mp4a" in acodec or "aac" in acodec or ext_raw == "m4a":
             codec_lbl = "AAC"
@@ -1076,16 +1416,18 @@ def _sc_fast_download(
         dest_dir, _safe_stem(f"{meta['artist']} - {meta['title']}"), audio_format
     )
     ext = _yt_codec_for_format(audio_format)
-    with yt_dlp.YoutubeDL(
-        _download_opts(dest_dir, _escape(stem), on_progress, audio_format=audio_format)
-    ) as ydl:
-        ydl.add_default_extra_info(ie_result, ie, info["_resolved_url"])
-        result = ydl.process_ie_result(ie_result, download=True)
-    src_s, chain_s = _describe_source_stream(result, audio_format, sc_transcoding=best)
-    meta["_source_stream"] = src_s
-    meta["_stream_chain"] = chain_s
-    raw_path = _result_path(result, dest_dir / f"{stem}.{ext}")
-    return _finalize_audio_format(raw_path, audio_format, on_progress)
+    with _isolated_staging_dir() as staging_dir:
+        with yt_dlp.YoutubeDL(
+            _download_opts(staging_dir, _escape(stem), on_progress, audio_format=audio_format)
+        ) as ydl:
+            ydl.add_default_extra_info(ie_result, ie, info["_resolved_url"])
+            result = ydl.process_ie_result(ie_result, download=True)
+        src_s, chain_s = _describe_source_stream(result, audio_format, sc_transcoding=best)
+        meta["_source_stream"] = src_s
+        meta["_stream_chain"] = chain_s
+        raw_path = _resolve_staged_file(staging_dir, _result_path(result, staging_dir / f"{stem}.{ext}"))
+        staged_final = _finalize_audio_format(raw_path, audio_format, on_progress)
+        return _safe_replace_file(staged_final, dest_dir / f"{stem}{staged_final.suffix}")
 
 
 def _sc_standard_download(
@@ -1107,25 +1449,31 @@ def _sc_standard_download(
     else:
         safe_base = ""
         name = "%(uploader)s - %(title)s"
-    opts = _download_opts(dest_dir, name, on_progress, audio_format=audio_format)
-    tok = _get_sc_oauth_token(sc_oauth_token) if (subscriber_hq or sc_oauth_token) else ""
-    if tok:
-        opts["username"] = "oauth"
-        opts["password"] = tok
-    with yt_dlp.YoutubeDL(opts) as ydl:
-        result = ydl.extract_info(url, download=True)
-        if result.get("_type") == "playlist":
-            raise PlaylistDetectedError(url)
-    if not meta.get("title"):  # карточку не получили заранее — берём данные из ответа yt-dlp
-        meta.update(title=result.get("title") or "", artist=result.get("uploader") or "")
-        meta.update(_apply_blacklist(meta))
-    src_s, chain_s = _describe_source_stream(result, audio_format)
-    meta["_source_stream"] = src_s
-    meta["_stream_chain"] = chain_s
-    ext = _yt_codec_for_format(audio_format)
-    fallback_stem = safe_base or _safe_stem(f"{meta.get('artist', '')} - {meta.get('title', 'track')}")
-    raw_path = _result_path(result, dest_dir / f"{fallback_stem}.{ext}")
-    return _finalize_audio_format(raw_path, audio_format, on_progress)
+    with _isolated_staging_dir() as staging_dir:
+        opts = _download_opts(staging_dir, name, on_progress, audio_format=audio_format)
+        tok = _get_sc_oauth_token(sc_oauth_token) if (subscriber_hq or sc_oauth_token) else ""
+        if tok:
+            opts["username"] = "oauth"
+            opts["password"] = tok
+        with yt_dlp.YoutubeDL(opts) as ydl:
+            result = ydl.extract_info(url, download=True)
+            if result.get("_type") == "playlist":
+                raise PlaylistDetectedError(url)
+        if not meta.get("title"):  # карточку не получили заранее — берём данные из ответа yt-dlp
+            meta.update(title=result.get("title") or "", artist=result.get("uploader") or "")
+            meta.update(_apply_blacklist(meta))
+        src_s, chain_s = _describe_source_stream(result, audio_format)
+        meta["_source_stream"] = src_s
+        meta["_stream_chain"] = chain_s
+        ext = _yt_codec_for_format(audio_format)
+        final_stem = safe_base or _prepare_safe_stem(
+            dest_dir,
+            _safe_stem(f"{meta.get('artist', '')} - {meta.get('title', 'track')}"),
+            audio_format,
+        )
+        raw_path = _resolve_staged_file(staging_dir, _result_path(result, staging_dir / f"{final_stem}.{ext}"))
+        staged_final = _finalize_audio_format(raw_path, audio_format, on_progress)
+        return _safe_replace_file(staged_final, dest_dir / f"{final_stem}{staged_final.suffix}")
 
 
 def _download_soundcloud(
@@ -1150,6 +1498,8 @@ def _download_soundcloud(
         raise DownloadError(tr("err_not_a_track"))
 
     raw_meta = _info_to_meta(info) if info else {}
+    if raw_meta:
+        raw_meta["origin_url"] = url
 
     # 1) Трек закрыт на SoundCloud → ищем на YouTube по сырым (неочищенным) метаданным,
     # а чёрный список применяем перед сохранением файла и тегов
@@ -1200,6 +1550,10 @@ def _download_soundcloud(
                 )
             raise DownloadError(_friendly_error(e)) from e
 
+    actual_src = str(meta.get("permalink_url") or (info.get("_resolved_url") if info else "") or url).strip()
+    meta["source_url"] = actual_src
+    meta["origin_url"] = url
+
     _enrich_bpm_and_key(path, meta, on_progress)
     on_progress(0.98, tr("dl_writing_tags"))
     apply_id3_tags(path, meta, cover.result(timeout=HTTP_TIMEOUT + 5) if cover else None)
@@ -1208,6 +1562,8 @@ def _download_soundcloud(
         "artist": meta.get("artist", ""),
         "path": str(path),
         "source": "soundcloud",
+        "source_url": actual_src,
+        "origin_url": url,
         "ext": path.suffix.lstrip(".").lower() or audio_format,
         "hq_used": bool(subscriber_hq),
         "bpm": meta.get("bpm", ""),
@@ -1222,13 +1578,25 @@ def _download_soundcloud(
 # ════════════════════════════════════════════════════════════════════════════
 def _norm_variant_set(words: set[str]) -> set[str]:
     out = set(words)
-    if "rmx" in out or "rework" in out:
+    if "rmx" in out:
         out.add("remix")
+    if "acappella" in out:
+        out.add("acapella")
+    if "unplugged" in out:
+        out.add("acoustic")
+    if "lo" in out and "fi" in out:
+        out.add("lofi")
     return out
 
 
 def _has_version_conflict(orig_title: str, orig_artist: str, cand_title: str) -> bool:
-    """Проверяет, не отличается ли тип версии (Remix / VIP / Live / Slowed / Instrumental)."""
+    """
+    Строго проверяет, не отличается ли тип версии (Remix / VIP / Live / Concert / Acoustic / Edit / Slowed).
+    Также отсекает записи концертов и DJ-сетов по фразовым шаблонам (`live at ...`, `boiler room`, `dj set`).
+    """
+    if _LIVE_OR_SET_RE.search(cand_title or "") and not _LIVE_OR_SET_RE.search(orig_title or ""):
+        return True
+
     orig_w = _norm_variant_set(_tokens(orig_title))
     art_w = _norm_variant_set(_tokens(orig_artist))
     cand_w = _norm_variant_set(_tokens(cand_title))
@@ -1242,6 +1610,23 @@ def _has_version_conflict(orig_title: str, orig_artist: str, cand_title: str) ->
     return False
 
 
+def _extract_candidate_song_title(clean_cand: str, artist_names: list[str]) -> str:
+    """
+    Отделяет префикс исполнителя из заголовка ролика ('KAVARI - Like That' → 'Like That'),
+    чтобы сверять именно название трека и не пропускать чужие песни с похожими словами.
+    """
+    artist_comps = {_compact(a) for a in artist_names if _compact(a)}
+    for sep in (" - ", " – ", " — ", ": "):
+        if sep in clean_cand:
+            left, right = clean_cand.split(sep, 1)
+            l_comp = _compact(left)
+            if right.strip() and l_comp and any(
+                ac == l_comp or (len(ac) >= 3 and ac in l_comp) for ac in artist_comps
+            ):
+                return right.strip()
+    return clean_cand
+
+
 def _match_track_candidate(
     title: str,
     artist: str,
@@ -1252,7 +1637,8 @@ def _match_track_candidate(
     via_isrc: bool = False,
 ) -> tuple[bool, float]:
     """
-    Устойчивое сопоставление трека по очищенному названию, псевдонимам артиста и маркерам версий.
+    Строгое двустороннее сопоставление трека по очищенному названию, псевдонимам артиста и маркерам версий.
+    Не допускает ложных совпадений по короткой подстроке ('Run' ≠ 'Blood Run Cold', 'Like That' ≠ 'How You Like That').
     Возвращает (совпало_ли, текстовый_бонус_точности).
     """
     if _has_version_conflict(title, artist, cand_title):
@@ -1262,27 +1648,46 @@ def _match_track_candidate(
     clean_cand = _strip_title_noise(cand_title) or cand_title
     clean_author = re.sub(r"\s*-\s*Topic$", "", (cand_author or "").strip(), flags=re.I)
 
-    # 1) Сверка названия
+    artist_names = list(aliases or [])
+    if artist and artist.lower() not in {a.lower() for a in artist_names}:
+        artist_names.insert(0, artist)
+
+    cand_song = _extract_candidate_song_title(clean_cand, artist_names)
+
+    # 1) Двусторонняя сверка названия трека (без подстрочного поиска коротких слов!)
     t_toks = _expanded_tokens(clean_sc) - _STOP_WORDS
     if not t_toks:
         t_toks = _expanded_tokens(clean_sc)
+
     c_title_toks = _expanded_tokens(clean_cand)
+    c_song_toks = _expanded_tokens(cand_song)
 
     comp_sc = _compact(clean_sc)
-    comp_cand = _compact(clean_cand)
+    comp_cand_song = _compact(cand_song)
 
-    overlap = (len(t_toks & c_title_toks) / len(t_toks)) if t_toks else 0.0
-    compact_hit = bool(comp_sc and ((len(comp_sc) >= 3 and comp_sc in comp_cand) or comp_sc == comp_cand))
-    if overlap < 0.6 and not compact_hit:
+    overlap = (len(t_toks & c_song_toks) / len(t_toks)) if t_toks else 0.0
+    exact_comp_hit = bool(comp_sc and comp_sc == comp_cand_song)
+
+    min_overlap = 1.0 if len(t_toks) <= 2 else 0.75
+    if overlap < min_overlap and not exact_comp_hit:
         return False, 0.0
+
+    # Защита от лишних слов чужих треков ('How You Like That' при поиске 'Like That')
+    artist_toks: set[str] = set()
+    for al in artist_names:
+        artist_toks |= _expanded_tokens(al)
+    if label:
+        artist_toks |= _expanded_tokens(label)
+
+    cand_core_toks = c_song_toks - artist_toks - _STOP_WORDS - _SAFE_CAND_EXTRA_TOKENS
+    if cand_core_toks and not exact_comp_hit:
+        precision = len(t_toks & cand_core_toks) / len(cand_core_toks)
+        if precision < 0.6:
+            return False, 0.0
 
     # 2) Сверка артиста (по всем известным алиасам, слитному/раздельному написанию или лейблу)
     cand_all_toks = c_title_toks | _expanded_tokens(clean_author)
     cand_all_comp = _compact(f"{clean_cand} {clean_author}")
-
-    artist_names = list(aliases or [])
-    if artist and artist.lower() not in {a.lower() for a in artist_names}:
-        artist_names.insert(0, artist)
 
     artist_ok = not artist_names
     exact_channel_hit = False
@@ -1291,28 +1696,46 @@ def _match_track_candidate(
     for al in artist_names:
         al_comp = _compact(al)
         al_toks = _expanded_tokens(al) - _STOP_WORDS
-        if al_comp and comp_author and (al_comp == comp_author or al_comp in comp_author):
+        if al_comp and comp_author and (al_comp == comp_author or (len(al_comp) >= 4 and al_comp in comp_author)):
             artist_ok = True
             exact_channel_hit = True
             break
-        if (len(al_comp) >= 2 and al_comp in cand_all_comp) or (al_toks and (al_toks & cand_all_toks)):
+        if (len(al_comp) >= 4 and al_comp in cand_all_comp) or (al_toks and al_toks <= cand_all_toks):
             artist_ok = True
             break
 
     if not artist_ok and label:
         lbl_comp = _compact(label)
-        if len(lbl_comp) >= 3 and lbl_comp in cand_all_comp:
+        if len(lbl_comp) >= 4 and lbl_comp in cand_all_comp:
             artist_ok = True
 
     if not artist_ok and not via_isrc:
         return False, 0.0
 
-    bonus = overlap * 12.0
-    if comp_sc and (comp_sc == comp_cand or f"-{comp_sc}" in _compact(cand_title)):
-        bonus += 6.0
+    bonus = overlap * 14.0
+    if exact_comp_hit:
+        bonus += 12.0
     if exact_channel_hit:
         bonus += 16.0
     return True, bonus
+
+
+def _classify_yt_release_type(yt_title: str, channel: str) -> tuple[float, bool]:
+    """
+    Оценивает студийность ролика YouTube ДО очистки скобок:
+      • Авто-канал 'Artist - Topic'        → +28 баллов (чистый мастер-релиз дистрибьютора);
+      • '(Official Audio)' / '(Audio)'     → +20 баллов (официальная аудиодорожка без клиповых вставок);
+      • 'Official Music Video' / '(MV)'    → -22 балла и флаг is_music_video=True (строгий лимит длительности).
+    """
+    ch_low = (channel or "").strip().lower()
+    is_topic = ch_low.endswith("- topic") or ch_low == "various artists - topic"
+    if is_topic:
+        return 28.0, False
+    if _MUSIC_VIDEO_RE.search(yt_title or ""):
+        return -22.0, True
+    if _OFFICIAL_AUDIO_RE.search(yt_title or ""):
+        return 20.0, False
+    return 0.0, False
 
 
 def _is_same_track(title: str, artist: str, cand_title: str, cand_author: str) -> bool:
@@ -1351,10 +1774,12 @@ def _probe_yt_duration(url: str) -> float:
         return 0.0
 
 
-def find_youtube_match(meta: dict) -> dict | None:
+def find_youtube_candidates(meta: dict, max_results: int = 4) -> list[dict]:
     """
-    Ищет трек на YouTube с каскадом запросов (название+артист, ISRC, очищенный заголовок, псевдонимы)
-    и выбирает лучшего кандидата по совпадению названия/артиста и близости длительности (в т.ч. 1–3 сек).
+    Ищет студийные копии трека на YouTube с каскадом запросов (Official Audio, ISRC, название+артист, алиасы)
+    и возвращает до `max_results` проверенных кандидатов по убыванию точности.
+    Если кандидат №1 (например, авто-релиз Topic) заблокирован в стране пользователя,
+    загрузчик сможет сразу скачать проверенного студийного кандидата №2 вместо сторонних площадок.
     """
     title = (meta.get("title") or "").strip()
     artist = (meta.get("artist") or "").strip()
@@ -1363,11 +1788,10 @@ def find_youtube_match(meta: dict) -> dict | None:
     isrc = (meta.get("isrc") or "").strip()
     target = float(meta.get("duration") or 0)
     if not title:
-        return None
+        return []
 
     clean_title = _strip_title_noise(title) or title
 
-    # Формируем каскад поисковых запросов без дублей
     queries: list[tuple[str, int, bool]] = []
     seen_q: set[str] = set()
 
@@ -1377,9 +1801,11 @@ def find_youtube_match(meta: dict) -> dict | None:
             seen_q.add(norm)
             queries.append((q.strip(" -"), limit, via_isrc))
 
-    add_query(f"{artist} - {clean_title}" if artist else clean_title, 10, False)
+    base_q = f"{artist} - {clean_title}" if artist else clean_title
+    add_query(base_q, 10, False)
     if isrc:
         add_query(f'"{isrc}"', 6, True)
+    add_query(f"{base_q} Official Audio", 8, False)
     if clean_title.lower() != title.lower():
         add_query(f"{artist} - {title}" if artist else title, 8, False)
     for alt in aliases:
@@ -1389,12 +1815,10 @@ def find_youtube_match(meta: dict) -> dict | None:
         add_query(f'"{artist}" "{clean_title}"', 8, False)
 
     seen_ids: set[str] = set()
-    best: dict | None = None
-    best_score = float("-inf")
+    scored_hits: list[tuple[float, dict]] = []
     missing_dur_candidates: list[tuple[dict, float, bool]] = []
 
     def evaluate_entry(e: dict, via_isrc: bool, resolved_dur: float | None = None):
-        nonlocal best, best_score
         vid = e.get("id")
         yt_title = (e.get("title") or "").strip()
         channel = (e.get("channel") or e.get("uploader") or "").strip()
@@ -1411,35 +1835,39 @@ def find_youtube_match(meta: dict) -> dict | None:
             missing_dur_candidates.append((e, text_bonus, via_isrc))
             return
 
+        type_bonus, is_mv = _classify_yt_release_type(yt_title, channel)
         diff = abs(dur - target) if (target > 0 and dur > 0) else 0.0
-        max_diff = 5.0 if (via_isrc and not _expanded_tokens(artist) & _expanded_tokens(f"{yt_title} {channel}")) else MAX_DURATION_DIFF
+        max_diff = 3.5 if is_mv else (
+            5.0 if (via_isrc and not _expanded_tokens(artist) & _expanded_tokens(f"{yt_title} {channel}"))
+            else MAX_DURATION_DIFF
+        )
         if target > 0 and (dur <= 0 or diff > max_diff):
             return
 
-        score = 100.0 - diff * 3.0 + text_bonus
+        score = 100.0 - diff * 4.0 + text_bonus + type_bonus
         if diff <= 1.5:
-            score += 24.0
+            score += 28.0
         elif diff <= 3.5:
             score += 18.0
-        elif diff <= 6.0:
-            score += 8.0
-        if "topic" in channel.lower():
-            score += 20.0
+        elif diff <= 5.5:
+            score += 6.0
         if via_isrc:
             score += 22.0
         if label and _compact(label) and _compact(label) in _compact(channel):
             score += 10.0
 
-        if score > best_score:
-            best_score = score
-            best = {
+        scored_hits.append((
+            score,
+            {
                 "id": vid,
                 "url": f"https://www.youtube.com/watch?v={vid}",
                 "title": yt_title,
                 "channel": channel,
                 "duration": dur,
                 "diff": diff,
-            }
+                "score": round(score, 1),
+            },
+        ))
 
     for query_str, limit, via_isrc in queries:
         for e in _yt_search_entries(query_str, limit=limit):
@@ -1449,23 +1877,31 @@ def find_youtube_match(meta: dict) -> dict | None:
             seen_ids.add(vid)
             evaluate_entry(e, via_isrc)
 
-        # Если уже найден высокоточный результат (расхождение ≤ 4 сек и высокий балл) — не тратим время дальше
-        if best is not None and best_score >= 112.0 and best["diff"] <= 4.0:
-            return best
+        # Если уже есть минимум 2 сильных студийных кандидата (или 1 эталонный + запасной) — экономим время
+        scored_hits.sort(key=lambda item: item[0], reverse=True)
+        strong = [h for sc, h in scored_hits if sc >= 132.0 and h["diff"] <= 3.0]
+        if len(strong) >= 2:
+            break
 
-    # Если у перспективных кандидатов в плоском поиске не было длительности — уточняем её точечно (до 2 видео)
-    if best is None and missing_dur_candidates:
+    if not scored_hits and missing_dur_candidates:
         missing_dur_candidates.sort(key=lambda item: item[1], reverse=True)
         for e, _, via_isrc in missing_dur_candidates[:2]:
             probed = _probe_yt_duration(f"https://www.youtube.com/watch?v={e['id']}")
             if probed > 0:
                 evaluate_entry(e, via_isrc, resolved_dur=probed)
 
-    return best
+    scored_hits.sort(key=lambda item: item[0], reverse=True)
+    return [item[1] for item in scored_hits[:max(1, int(max_results))]]
+
+
+def find_youtube_match(meta: dict) -> dict | None:
+    """Возвращает лучшего проверенного кандидата на YouTube (или None)."""
+    cands = find_youtube_candidates(meta, max_results=1)
+    return cands[0] if cands else None
 
 
 def find_soundcloud_match(artist: str, title: str, target_dur: float = 0.0) -> dict | None:
-    """Обратный поиск на SoundCloud: нужен для обложки/тегов YouTube-треков или как запасной источник."""
+    """Обратный поиск на SoundCloud: используется только при строгом совпадении названия и длительности."""
     query = f"{artist} {title}".strip()
     if not query:
         return None
@@ -1477,24 +1913,207 @@ def find_soundcloud_match(artist: str, title: str, target_dur: float = 0.0) -> d
     best, best_score = None, float("-inf")
     for info in (res or {}).get("collection") or []:
         meta = _info_to_meta(info)
-        dur = meta["duration"]
-        diff = abs(dur - target_dur) if target_dur and dur else 0.0
+        dur = float(meta.get("duration") or 0.0)
+        if target_dur > 0 and dur <= 0:
+            continue
+        diff = abs(dur - target_dur) if (target_dur > 0 and dur > 0) else 0.0
         ok, text_bonus = _match_track_candidate(
             title, artist, meta["title"], meta["artist"], aliases=meta.get("artist_aliases")
         )
-        if diff > MAX_DURATION_DIFF or not ok:
+        if not ok:
             continue
-        score = 100 - diff * 3.0 + text_bonus + (0 if meta["restriction"] else 15)  # открытые треки — в приоритете
+        if target_dur > 0 and diff > ALT_MAX_DURATION_DIFF:
+            continue
+        # Если длительность неизвестна (target_dur <= 0), требуем идеального совпадения склеенного названия
+        if target_dur <= 0 and _compact(_strip_title_noise(title) or title) != _compact(
+            _strip_title_noise(meta["title"]) or meta["title"]
+        ):
+            continue
+        score = 100.0 - diff * 4.0 + text_bonus + (0 if meta["restriction"] else 15)
         if score > best_score:
             best, best_score = {**meta, "diff": diff}, score
     return best
 
 
-def find_open_sc_copy(meta: dict) -> dict | None:
-    """Ищет открытую (не DRM / не превью) перезалитую копию того же трека на SoundCloud."""
+def enrich_meta_via_deezer(meta: dict) -> bool:
+    """
+    Обогащает карточку закрытого трека точным кодом ISRC, альбомом, годом и длительностью
+    через бесплатный публичный API Deezer (без ключей и авторизации).
+    Возвращает True, если метаданные были дополнены.
+    """
+    title = (meta.get("title") or "").strip()
+    artist = (meta.get("artist") or "").strip()
+    target = float(meta.get("duration") or 0.0)
+    if not title:
+        return False
+    if meta.get("isrc") and meta.get("album") and target > 0:
+        return False
+
+    clean_title = _strip_title_noise(title) or title
+    query = f"{artist} {clean_title}".strip()
+    if not query:
+        return False
+
+    search_url = f"https://api.deezer.com/search?q={urllib.parse.quote(query)}&limit=6"
+    data = _http_get_json(search_url, timeout=6.0)
+    items = (data or {}).get("data") if isinstance(data, dict) else None
+    if not items:
+        return False
+
+    best_item = None
+    best_score = float("-inf")
+    comp_target_title = _compact(clean_title)
+
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        dz_id = item.get("id")
+        dz_title = (item.get("title") or "").strip()
+        dz_artist = ((item.get("artist") or {}).get("name") or "").strip()
+        dz_dur = float(item.get("duration") or 0.0)
+        if not dz_id or not dz_title or dz_dur <= 0:
+            continue
+        diff = abs(dz_dur - target) if target > 0 else 0.0
+        if target > 0 and diff > 3.5:
+            continue
+        ok, text_bonus = _match_track_candidate(
+            title,
+            artist,
+            dz_title,
+            dz_artist,
+            aliases=meta.get("artist_aliases"),
+            label=meta.get("label") or "",
+        )
+        if not ok:
+            continue
+        if target <= 0 and _compact(_strip_title_noise(dz_title) or dz_title) != comp_target_title:
+            continue
+        score = 100.0 - diff * 5.0 + text_bonus
+        if score > best_score:
+            best_score = score
+            best_item = item
+
+    if not best_item:
+        return False
+
+    det = _http_get_json(f"https://api.deezer.com/track/{best_item['id']}", timeout=6.0)
+    if not isinstance(det, dict):
+        det = best_item
+
+    changed = False
+    isrc = str(det.get("isrc") or "").strip()
+    if isrc and not meta.get("isrc"):
+        meta["isrc"] = isrc
+        changed = True
+    alb_obj = det.get("album") if isinstance(det.get("album"), dict) else (best_item.get("album") or {})
+    alb_title = str((alb_obj or {}).get("title") or "").strip()
+    if alb_title and not meta.get("album"):
+        meta["album"] = alb_title
+        changed = True
+    if target <= 0:
+        dz_dur = float(det.get("duration") or best_item.get("duration") or 0.0)
+        if dz_dur > 0:
+            meta["duration"] = dz_dur
+            changed = True
+    if not meta.get("artwork_url"):
+        art = str((alb_obj or {}).get("cover_xl") or (alb_obj or {}).get("cover_big") or "").strip()
+        if art:
+            meta["artwork_url"] = art
+            changed = True
+    if not meta.get("year"):
+        rdate = str(det.get("release_date") or "")[:4]
+        if rdate.isdigit():
+            meta["year"] = rdate
+            changed = True
+
+    if changed:
+        logger.info(
+            f"Deezer enriched meta for '{artist} - {title}': ISRC={meta.get('isrc') or '-'}, dur={float(meta.get('duration') or 0):.0f}s",
+            tag="MATCH",
+        )
+    return changed
+
+
+def find_audius_match(meta: dict) -> dict | None:
+    """
+    Ищет открытый студийный поток 320 kbps MP3 в децентрализованной сети Audius
+    (0 региональных блокировок по всему миру, строгая сверка длительности ≤ 4 сек).
+    """
     title = (meta.get("title") or "").strip()
     artist = (meta.get("artist") or "").strip()
     target = float(meta.get("duration") or 0)
+    if target <= 0 or not title:
+        return None
+    clean_title = _strip_title_noise(title) or title
+    query = f"{artist} {clean_title}".strip()
+    if not query:
+        return None
+
+    api = f"https://api.audius.co/v1/tracks/search?query={urllib.parse.quote(query)}&app_name=SCDownloader"
+    data = _http_get_json(api, timeout=7.0)
+    items = (data or {}).get("data") if isinstance(data, dict) else None
+    if not items:
+        return None
+
+    best, best_score = None, float("-inf")
+    for item in items[:12]:
+        if not isinstance(item, dict):
+            continue
+        tid = str(item.get("id") or "").strip()
+        if not tid or item.get("is_delete") or item.get("is_streamable") is False or item.get("is_premium"):
+            continue
+        au_title = (item.get("title") or "").strip()
+        user = item.get("user") or {}
+        au_artist = (user.get("name") or user.get("handle") or "").strip()
+        au_handle = (user.get("handle") or "").strip()
+        dur = float(item.get("duration") or 0)
+        if not au_title or dur <= 0:
+            continue
+        diff = abs(dur - target)
+        if diff > ALT_MAX_DURATION_DIFF:
+            continue
+        cand_author = f"{au_artist} {au_handle}".strip() if au_handle and au_handle.lower() != au_artist.lower() else au_artist
+        ok, text_bonus = _match_track_candidate(
+            title,
+            artist,
+            au_title,
+            cand_author,
+            aliases=meta.get("artist_aliases"),
+            label=meta.get("label") or "",
+        )
+        if not ok:
+            continue
+        score = 100.0 - diff * 4.0 + text_bonus
+        if score > best_score:
+            best_score = score
+            perm = str(item.get("permalink") or "").strip()
+            web_url = (
+                f"https://audius.co{perm}"
+                if perm.startswith("/")
+                else (perm if perm.startswith("http") else f"https://audius.co/tracks/{tid}")
+            )
+            art_obj = item.get("artwork") if isinstance(item.get("artwork"), dict) else {}
+            best = {
+                "id": tid,
+                "url": f"https://api.audius.co/v1/tracks/{tid}/stream?app_name=SCDownloader",
+                "webpage_url": web_url,
+                "title": au_title,
+                "channel": au_artist or au_handle,
+                "duration": dur,
+                "diff": diff,
+                "provider": "Audius",
+                "artwork_url": str(art_obj.get("1000x1000") or art_obj.get("480x480") or "").strip(),
+            }
+    return best
+
+
+def find_open_sc_copy(meta: dict) -> dict | None:
+    """Ищет открытую (не DRM / не превью) копию того же трека на SoundCloud со строгой сверкой длительности."""
+    title = (meta.get("title") or "").strip()
+    artist = (meta.get("artist") or "").strip()
+    target = float(meta.get("duration") or 0)
+    if target <= 0:
+        return None
     sc_id = str(meta.get("id") or "")
     clean_title = _strip_title_noise(title) or title
     query = f"{artist} {clean_title}".strip()
@@ -1511,8 +2130,10 @@ def find_open_sc_copy(meta: dict) -> dict | None:
         if cand["id"] == sc_id or cand.get("restriction") or not cand.get("permalink_url"):
             continue
         dur = float(cand.get("duration") or 0)
-        diff = abs(dur - target) if (target and dur) else 0.0
-        if target and (dur <= 0 or diff > 6.0):
+        if dur <= 0:
+            continue
+        diff = abs(dur - target)
+        if diff > ALT_MAX_DURATION_DIFF:
             continue
         ok, text_bonus = _match_track_candidate(
             title,
@@ -1524,7 +2145,7 @@ def find_open_sc_copy(meta: dict) -> dict | None:
         )
         if not ok:
             continue
-        score = 100.0 - diff * 3.0 + text_bonus
+        score = 100.0 - diff * 4.0 + text_bonus
         if score > best_score:
             best_score = score
             best = {
@@ -1540,23 +2161,49 @@ def find_open_sc_copy(meta: dict) -> dict | None:
 
 
 def find_bandcamp_match(meta: dict) -> dict | None:
-    """Ищет открытый трек на Bandcamp (публичный поиск + проверка через yt-dlp без скачивания)."""
+    """
+    Ищет открытый студийный трек через публичный JSON API Bandcamp
+    (с предварительной фильтрацией по названию/артисту и проверкой длительности ≤ 4 сек).
+    """
     title = (meta.get("title") or "").strip()
     artist = (meta.get("artist") or "").strip()
     target = float(meta.get("duration") or 0)
+    if target <= 0 or not title:
+        return None
     clean_title = _strip_title_noise(title) or title
     query = f"{artist} {clean_title}".strip()
     if not query:
         return None
-    try:
-        search_url = "https://bandcamp.com/search?q=" + urllib.parse.quote(query)
-        req = urllib.request.Request(search_url, headers=_HEADERS)
-        with urllib.request.urlopen(req, timeout=HTTP_TIMEOUT) as resp:
-            html = resp.read().decode("utf-8", "ignore")
-    except Exception:
-        return None
 
-    links = list(dict.fromkeys(re.findall(r"https://[a-z0-9-]+\.bandcamp\.com/track/[a-z0-9-]+", html)))[:4]
+    data = _http_post_json(
+        "https://bandcamp.com/api/bcsearch_public_api/1/autocomplete_elastic",
+        {"search_text": query, "search_filter": "t", "full_page": False, "fan_id": None},
+        headers={"Origin": "https://bandcamp.com", "Referer": "https://bandcamp.com/"},
+        timeout=7.0,
+    )
+    results = (((data or {}).get("auto") or {}).get("results") or []) if isinstance(data, dict) else []
+    links: list[str] = []
+    for item in results:
+        if not isinstance(item, dict) or item.get("type") != "t":
+            continue
+        link = str(item.get("item_url_path") or "").strip()
+        if not link.startswith("http") or link in links:
+            continue
+        bc_name = (item.get("name") or "").strip()
+        bc_band = (item.get("band_name") or "").strip()
+        ok, _ = _match_track_candidate(
+            title,
+            artist,
+            bc_name,
+            bc_band,
+            aliases=meta.get("artist_aliases"),
+            label=meta.get("label") or "",
+        )
+        if ok:
+            links.append(link)
+        if len(links) >= 3:
+            break
+
     if not links:
         return None
 
@@ -1572,8 +2219,10 @@ def find_bandcamp_match(meta: dict) -> dict | None:
             bc_title = (info.get("track") or info.get("title") or "").strip()
             bc_artist = (info.get("artist") or info.get("uploader") or "").strip()
             dur = float(info.get("duration") or 0)
-            diff = abs(dur - target) if (target and dur) else 0.0
-            if target and (dur <= 0 or diff > MAX_DURATION_DIFF):
+            if dur <= 0:
+                continue
+            diff = abs(dur - target)
+            if diff > ALT_MAX_DURATION_DIFF:
                 continue
             ok, text_bonus = _match_track_candidate(
                 title,
@@ -1585,12 +2234,13 @@ def find_bandcamp_match(meta: dict) -> dict | None:
             )
             if not ok:
                 continue
-            score = 100.0 - diff * 3.0 + text_bonus
+            score = 100.0 - diff * 4.0 + text_bonus
             if score > best_score:
                 best_score = score
                 best = {
                     "id": str(info.get("id") or link),
                     "url": link,
+                    "webpage_url": link,
                     "title": bc_title,
                     "channel": bc_artist,
                     "duration": dur,
@@ -1600,25 +2250,90 @@ def find_bandcamp_match(meta: dict) -> dict | None:
     return best
 
 
-def find_dailymotion_match(meta: dict) -> dict | None:
-    """Ищет открытую копию трека через публичный API Dailymotion."""
+def find_hearthis_match(meta: dict) -> dict | None:
+    """
+    Ищет открытый трек на DJ-платформе Hearthis.at (128–320 kbps MP3 / WAV,
+    без региональных ограничений, строгая сверка длительности ≤ 4 сек).
+    """
     title = (meta.get("title") or "").strip()
     artist = (meta.get("artist") or "").strip()
     target = float(meta.get("duration") or 0)
+    if target <= 0 or not title:
+        return None
     clean_title = _strip_title_noise(title) or title
     query = f"{artist} {clean_title}".strip()
     if not query:
         return None
-    try:
-        api = (
-            "https://api.dailymotion.com/videos?search="
-            + urllib.parse.quote(query)
-            + "&fields=id,title,duration,owner.screenname&limit=8"
+
+    api = f"https://api-v2.hearthis.at/search/?t={urllib.parse.quote(query)}&page=1&count=12"
+    items = _http_get_json(api, timeout=7.0)
+    if not isinstance(items, list) or not items:
+        return None
+
+    best, best_score = None, float("-inf")
+    for item in items:
+        if not isinstance(item, dict) or str(item.get("private") or "0") == "1":
+            continue
+        ht_title = (item.get("title") or "").strip()
+        user = item.get("user") or {}
+        ht_artist = (user.get("username") or user.get("permalink") or "").strip()
+        try:
+            dur = float(item.get("duration") or 0)
+        except (TypeError, ValueError):
+            dur = 0.0
+        perm_url = str(item.get("permalink_url") or "").strip()
+        stream_u = str(item.get("stream_url") or "").strip()
+        target_u = perm_url or stream_u
+        if not ht_title or not target_u or dur <= 0:
+            continue
+        diff = abs(dur - target)
+        if diff > ALT_MAX_DURATION_DIFF:
+            continue
+        ok, text_bonus = _match_track_candidate(
+            title,
+            artist,
+            ht_title,
+            ht_artist,
+            aliases=meta.get("artist_aliases"),
+            label=meta.get("label") or "",
         )
-        req = urllib.request.Request(api, headers=_HEADERS)
-        with urllib.request.urlopen(req, timeout=HTTP_TIMEOUT) as resp:
-            data = json.loads(resp.read().decode("utf-8"))
-    except Exception:
+        if not ok:
+            continue
+        score = 100.0 - diff * 4.0 + text_bonus + (6.0 if str(item.get("downloadable") or "0") == "1" else 0.0)
+        if score > best_score:
+            best_score = score
+            best = {
+                "id": str(item.get("id") or target_u),
+                "url": target_u,
+                "webpage_url": perm_url or target_u,
+                "title": ht_title,
+                "channel": ht_artist,
+                "duration": dur,
+                "diff": diff,
+                "provider": "Hearthis.at",
+            }
+    return best
+
+
+def find_dailymotion_match(meta: dict) -> dict | None:
+    """Ищет открытую копию трека через публичный API Dailymotion (строго ≤ 4 сек расхождения длительности)."""
+    title = (meta.get("title") or "").strip()
+    artist = (meta.get("artist") or "").strip()
+    target = float(meta.get("duration") or 0)
+    if target <= 0 or not title:
+        return None
+    clean_title = _strip_title_noise(title) or title
+    query = f"{artist} {clean_title}".strip()
+    if not query:
+        return None
+
+    api = (
+        "https://api.dailymotion.com/videos?search="
+        + urllib.parse.quote(query)
+        + "&fields=id,title,duration,owner.screenname&limit=10"
+    )
+    data = _http_get_json(api, timeout=7.0)
+    if not isinstance(data, dict):
         return None
 
     best, best_score = None, float("-inf")
@@ -1627,10 +2342,10 @@ def find_dailymotion_match(meta: dict) -> dict | None:
         dm_title = (item.get("title") or "").strip()
         channel = (item.get("owner.screenname") or "").strip()
         dur = float(item.get("duration") or 0)
-        if not vid or not dm_title:
+        if not vid or not dm_title or dur <= 0:
             continue
-        diff = abs(dur - target) if (target and dur) else 0.0
-        if target and (dur <= 0 or diff > MAX_DURATION_DIFF):
+        diff = abs(dur - target)
+        if diff > ALT_MAX_DURATION_DIFF:
             continue
         ok, text_bonus = _match_track_candidate(
             title,
@@ -1642,12 +2357,14 @@ def find_dailymotion_match(meta: dict) -> dict | None:
         )
         if not ok:
             continue
-        score = 100.0 - diff * 3.0 + text_bonus
+        score = 100.0 - diff * 4.0 + text_bonus
         if score > best_score:
             best_score = score
+            dm_url = f"https://www.dailymotion.com/video/{vid}"
             best = {
                 "id": vid,
-                "url": f"https://www.dailymotion.com/video/{vid}",
+                "url": dm_url,
+                "webpage_url": dm_url,
                 "title": dm_title,
                 "channel": channel,
                 "duration": dur,
@@ -1657,16 +2374,175 @@ def find_dailymotion_match(meta: dict) -> dict | None:
     return best
 
 
-def find_alternative_match(meta: dict) -> dict | None:
-    """Каскадный поиск открытых копий вне YouTube: SoundCloud-копия → Bandcamp → Dailymotion."""
-    for finder in (find_open_sc_copy, find_bandcamp_match, find_dailymotion_match):
+def find_rutube_match(meta: dict) -> dict | None:
+    """
+    Ищет студийную аудиокопию на Rutube (работает в РФ/СНГ без VPN даже при недоступном YouTube,
+    строго отсекает переводы, субтитры, каверы, концерты и расхождение длительности > 4 сек).
+    """
+    title = (meta.get("title") or "").strip()
+    artist = (meta.get("artist") or "").strip()
+    target = float(meta.get("duration") or 0)
+    if target <= 0 or not title:
+        return None
+    clean_title = _strip_title_noise(title) or title
+    query = f"{artist} {clean_title}".strip()
+    if not query:
+        return None
+
+    api = f"https://rutube.ru/api/search/video/?query={urllib.parse.quote(query)}&page=1"
+    data = _http_get_json(api, timeout=7.0)
+    results = (data or {}).get("results") if isinstance(data, dict) else None
+    if not results:
+        return None
+
+    best, best_score = None, float("-inf")
+    for item in results[:20]:
+        if not isinstance(item, dict):
+            continue
+        if (
+            item.get("is_livestream")
+            or item.get("is_paid")
+            or item.get("is_adult")
+            or item.get("is_locked")
+            or item.get("is_hidden")
+        ):
+            continue
+        vid = str(item.get("id") or "").strip()
+        rt_title = (item.get("title") or "").strip()
+        author = item.get("author") or {}
+        rt_channel = (author.get("name") or "").strip()
+        dur = float(item.get("duration") or 0)
+        v_url = str(item.get("video_url") or (f"https://rutube.ru/video/{vid}/" if vid else "")).strip()
+        if not v_url or not rt_title or dur <= 0:
+            continue
+        diff = abs(dur - target)
+        if diff > ALT_MAX_DURATION_DIFF:
+            continue
+        ok, text_bonus = _match_track_candidate(
+            title,
+            artist,
+            rt_title,
+            rt_channel,
+            aliases=meta.get("artist_aliases"),
+            label=meta.get("label") or "",
+        )
+        if not ok:
+            continue
+        score = 100.0 - diff * 4.0 + text_bonus
+        if score > best_score:
+            best_score = score
+            best = {
+                "id": vid or v_url,
+                "url": v_url,
+                "webpage_url": v_url,
+                "title": rt_title,
+                "channel": rt_channel,
+                "duration": dur,
+                "diff": diff,
+                "provider": "Rutube",
+            }
+    return best
+
+
+def find_yandex_music_match(meta: dict) -> dict | None:
+    """
+    Опциональный поиск студийного трека на Яндекс Музыке (вызывается ТОЛЬКО при `subscriber_hq=True`).
+    Отсекает трибьюты ('Originally Performed by...') и требует активную сессию Яндекс Плюс в браузере.
+    """
+    title = (meta.get("title") or "").strip()
+    artist = (meta.get("artist") or "").strip()
+    target = float(meta.get("duration") or 0)
+    if target <= 0 or not title or not _yt_cookie_candidates():
+        return None
+    clean_title = _strip_title_noise(title) or title
+    query = f"{artist} {clean_title}".strip()
+    if not query:
+        return None
+
+    api = f"https://api.music.yandex.net/search?text={urllib.parse.quote(query)}&type=track&page=0&nococr=true"
+    data = _http_get_json(api, timeout=6.0)
+    tracks = ((((data or {}).get("result") or {}).get("tracks") or {}).get("results") or []) if isinstance(data, dict) else []
+    if not tracks:
+        return None
+
+    best, best_score = None, float("-inf")
+    for item in tracks[:10]:
+        if not isinstance(item, dict) or item.get("available") is False:
+            continue
+        tid = item.get("id")
+        albums = item.get("albums") or []
+        aid = albums[0].get("id") if albums and isinstance(albums[0], dict) else None
+        if not tid or not aid:
+            continue
+        t_base = (item.get("title") or "").strip()
+        t_ver = (item.get("version") or "").strip()
+        ym_title = f"{t_base} ({t_ver})" if t_ver else t_base
+        ym_artists = ", ".join(
+            (a.get("name") or "").strip()
+            for a in (item.get("artists") or [])
+            if isinstance(a, dict) and (a.get("name") or "").strip()
+        )
+        dur = float(item.get("durationMs") or 0) / 1000.0
+        if not ym_title or dur <= 0:
+            continue
+        diff = abs(dur - target)
+        if diff > ALT_MAX_DURATION_DIFF:
+            continue
+        ok, text_bonus = _match_track_candidate(
+            title,
+            artist,
+            ym_title,
+            ym_artists,
+            aliases=meta.get("artist_aliases"),
+            label=meta.get("label") or "",
+        )
+        if not ok:
+            continue
+        score = 100.0 - diff * 4.0 + text_bonus
+        if score > best_score:
+            best_score = score
+            ym_url = f"https://music.yandex.ru/album/{aid}/track/{tid}"
+            best = {
+                "id": str(tid),
+                "url": ym_url,
+                "webpage_url": ym_url,
+                "title": ym_title,
+                "channel": ym_artists,
+                "duration": dur,
+                "diff": diff,
+                "provider": "Яндекс Музыка",
+                "requires_cookies": True,
+            }
+    return best
+
+
+_OPEN_ALT_FINDERS = (
+    find_audius_match,
+    find_open_sc_copy,
+    find_bandcamp_match,
+    find_hearthis_match,
+    find_dailymotion_match,
+    find_rutube_match,
+)
+
+
+def iter_alternative_matches(meta: dict):
+    """
+    Последовательно ищет проверенные копии трека на открытых площадках без региональных блокировок:
+    Audius (320 kbps) → SoundCloud (открытая копия) → Bandcamp → Hearthis.at → Dailymotion → Rutube.
+    """
+    for finder in _OPEN_ALT_FINDERS:
         try:
             hit = finder(meta)
             if hit:
-                return hit
+                yield hit
         except Exception:
             continue
-    return None
+
+
+def find_alternative_match(meta: dict) -> dict | None:
+    """Возвращает первого найденного кандидата из открытого анти-геоблок каскада."""
+    return next(iter_alternative_matches(meta), None)
 
 
 # ════════════════════════════════════════════════════════════════════════════
@@ -1697,9 +2573,14 @@ def _download_with_match(
     audio_format: str = "mp3",
     subscriber_hq: bool = False,
 ) -> dict:
-    """Скачивает найденную альтернативную/YouTube-копию и ставит очищенные теги SoundCloud."""
+    """Скачивает найденную альтернативную/YouTube-копию, проверяет полноту длительности и ставит теги."""
     clean_meta = _apply_blacklist(meta)
     provider = match.get("provider") or "YouTube"
+    actual_src = str(match.get("webpage_url") or match.get("url") or "").strip()
+    origin_u = str(meta.get("origin_url") or meta.get("permalink_url") or actual_src).strip()
+    clean_meta["source_url"] = actual_src
+    clean_meta["origin_url"] = origin_u
+
     raw_stem = _safe_stem(
         f"{clean_meta.get('artist') or match.get('channel') or 'Unknown'} - "
         f"{clean_meta.get('title') or match.get('title') or 'track'}"
@@ -1707,31 +2588,90 @@ def _download_with_match(
     stem = _prepare_safe_stem(dest_dir, raw_stem, audio_format)
     ext = _yt_codec_for_format(audio_format)
 
-    def _run(cookies_spec: tuple[str] | None):
-        opts = _download_opts(
-            dest_dir,
-            _escape(stem),
-            on_progress,
-            f"{provider}: ",
-            cookies_spec,
-            audio_format=audio_format,
-            subscriber_hq=subscriber_hq,
-        )
-        with yt_dlp.YoutubeDL(opts) as ydl:
-            return ydl.extract_info(match["url"], download=True)
+    dl_url = str(match.get("url") or actual_src).strip()
+    fmt_override = ""
+    if provider == "Rutube" or "rutube.ru" in dl_url.lower():
+        # Выбираем минимальный по весу видеопоток с полноценным звуком AAC-LC (mp4a.40.2, ≤720p), избегая тяжёлых 1080p/4K
+        fmt_override = "bestaudio/best[acodec*=mp4a.40.2][height<=720]/best[height<=720]/best[height<=480]/best"
 
-    result = (
-        _yt_run_with_cookies(_run, on_progress, prefer_cookies=subscriber_hq)
-        if source_tag == "yt_fallback"
-        else _run(None)
-    )
-    src_s, chain_s = _describe_source_stream(result, audio_format)
-    raw_path = _result_path(result, dest_dir / f"{stem}.{ext}")
-    path = _finalize_audio_format(raw_path, audio_format, on_progress, f"{provider}: ")
+    with _isolated_staging_dir() as staging_dir:
+        def _run(cookies_spec: tuple[str] | None, alt_client: bool = False):
+            _clear_dir_contents(staging_dir)
+            opts = _download_opts(
+                staging_dir,
+                _escape(stem),
+                on_progress,
+                f"{provider}: ",
+                cookies_spec,
+                audio_format=audio_format,
+                subscriber_hq=subscriber_hq,
+                alt_player_client=alt_client,
+                format_override=fmt_override,
+            )
+            with yt_dlp.YoutubeDL(opts) as ydl:
+                return ydl.extract_info(dl_url, download=True)
+
+        if source_tag == "yt_fallback":
+            result = _yt_run_with_cookies(
+                _run,
+                on_progress,
+                prefer_cookies=subscriber_hq,
+                alt_client_fn=lambda: _run(None, alt_client=True),
+            )
+        elif match.get("requires_cookies"):
+            global _working_cookie_browser
+            result = None
+            last_cookie_err: Exception | None = None
+            for spec in _yt_cookie_candidates():
+                try:
+                    result = _run(spec)
+                    _working_cookie_browser = spec[0]
+                    break
+                except Exception as err:
+                    _record_chromium_cookie_lock(err, spec[0])
+                    last_cookie_err = err
+                    continue
+            if result is None:
+                raise DownloadError(str(last_cookie_err or f"{provider}: нет активной подписки в браузере"))
+        else:
+            result = _run(None)
+
+        if isinstance(result, dict) and not result.get("duration") and match.get("duration"):
+            result["duration"] = match["duration"]
+
+        src_s, chain_s = _describe_source_stream(result, audio_format)
+        if provider == "Audius" and src_s in ("MP3", "Stream", "AUDIO"):
+            target_lbl = f"MP3 {MP3_BITRATE}" if config.normalize_audio_format(audio_format) == "mp3" else config.normalize_audio_format(audio_format).upper()
+            src_s, chain_s = "MP3 320 kbps", f"MP3 320 kbps → {target_lbl}"
+
+        raw_path = _resolve_staged_file(staging_dir, _result_path(result, staging_dir / f"{stem}.{ext}"))
+        staged_final = _finalize_audio_format(raw_path, audio_format, on_progress, f"{provider}: ")
+
+        # Жёсткая защита от 30-секундных превью прямо в staging_dir ДО переноса в папку пользователя
+        target_dur = float(meta.get("duration") or match.get("duration") or 0.0)
+        if target_dur > 45.0 and staged_final.is_file():
+            try:
+                af = MutagenFile(str(staged_final))
+                actual_len = float(getattr(getattr(af, "info", None), "length", 0) or 0.0)
+                if 0.5 < actual_len < (target_dur - 12.0):
+                    staged_final.unlink(missing_ok=True)
+                    raise DownloadError(
+                        f"{provider}: отдано короткое превью ({actual_len:.0f} сек вместо {target_dur:.0f} сек)"
+                    )
+            except DownloadError:
+                raise
+            except Exception:
+                pass
+
+        path = _safe_replace_file(staged_final, dest_dir / f"{stem}{staged_final.suffix}")
 
     _enrich_bpm_and_key(path, clean_meta, on_progress)
     on_progress(0.98, tr("dl_writing_sc_tags"))
-    fallback_art = f"https://i.ytimg.com/vi/{match['id']}/hqdefault.jpg" if source_tag == "yt_fallback" else ""
+    fallback_art = (
+        f"https://i.ytimg.com/vi/{match['id']}/hqdefault.jpg"
+        if source_tag == "yt_fallback"
+        else str(match.get("artwork_url") or "")
+    )
     art = cover.result(timeout=HTTP_TIMEOUT + 5) or (_fetch_bytes(fallback_art) if fallback_art else None)
     apply_id3_tags(path, clean_meta, art)
     out = {
@@ -1739,6 +2679,8 @@ def _download_with_match(
         "artist": clean_meta.get("artist", ""),
         "path": str(path),
         "source": source_tag,
+        "source_url": actual_src,
+        "origin_url": origin_u,
         "restriction": reason,
         "ext": path.suffix.lstrip(".").lower() or config.normalize_audio_format(audio_format),
         "hq_used": bool(subscriber_hq),
@@ -1748,9 +2690,9 @@ def _download_with_match(
         "stream_chain": chain_s,
     }
     if source_tag == "yt_fallback":
-        out.update({"yt_url": match["url"], "yt_diff": match["diff"]})
+        out.update({"yt_url": actual_src, "yt_diff": match["diff"]})
     else:
-        out.update({"alt_url": match["url"], "alt_diff": match["diff"], "alt_provider": provider})
+        out.update({"alt_url": actual_src, "alt_diff": match["diff"], "alt_provider": provider})
     return out
 
 
@@ -1761,44 +2703,97 @@ def _fallback_sc_to_youtube(
     *,
     audio_format: str = "mp3",
     subscriber_hq: bool = False,
+    skip_youtube: bool = False,
 ) -> dict:
     """
-    SoundCloud не отдаёт трек → ищем открытую копию на YouTube (с поддержкой cookies браузера),
-    а если YouTube недоступен или просит капчу/вход — ищем на SoundCloud / Bandcamp / Dailymotion.
+    Анти-геоблок каскад для закрытых треков (DRM / 30-сек превью Go+ / региональная блокировка):
+      1. Обогащение официального ISRC и альбома через публичный API Deezer;
+      2. До 4 проверенных студийных кандидатов на YouTube (Topic / Official Audio);
+      3. При `✦ HQ: ВКЛ` — Яндекс Музыка через сессию браузера (с отсевом 30-сек превью);
+      4. Открытый глобальный + RU каскад без геоблоков:
+         Audius (320 kbps) → SoundCloud (открытая копия) → Bandcamp → Hearthis.at → Dailymotion → Rutube.
     """
     reason = meta.get("restriction") or tr("restr_unavailable")
-    on_progress(
-        0.05,
-        tr("dl_searching_yt", reason=reason, artist=meta.get("artist", ""), title=meta.get("title", "")),
-    )
-    cover = _pool.submit(_fetch_bytes, meta.get("artwork_url", ""))   # обложка SoundCloud — в фоне
+    # Обогащаем ISRC / альбом / обложку через Deezer ДО запуска фоновой загрузки обложки и поиска на YouTube
     try:
-        match = find_youtube_match(meta)
+        enrich_meta_via_deezer(meta)
     except Exception:
-        match = None
+        pass
 
+    cover = _pool.submit(_fetch_bytes, meta.get("artwork_url", ""))   # обложка SoundCloud/Deezer — в фоне
     yt_err: Exception | None = None
-    if match:
-        on_progress(0.1, tr("dl_found_yt", diff=match["diff"]))
-        try:
-            return _download_with_match(
-                match,
-                meta,
-                dest_dir,
-                cover,
-                reason,
-                on_progress,
-                "yt_fallback",
-                audio_format=audio_format,
-                subscriber_hq=subscriber_hq,
-            )
-        except Exception as e:
-            yt_err = e
 
-    # Запасной каскад по открытым источникам (если YT не нашёл или затребовал вход без сессии)
+    if not skip_youtube:
+        on_progress(
+            0.05,
+            tr("dl_searching_yt", reason=reason, artist=meta.get("artist", ""), title=meta.get("title", "")),
+        )
+        try:
+            candidates = find_youtube_candidates(meta, max_results=4)
+        except Exception:
+            candidates = []
+
+        for idx, match in enumerate(candidates):
+            logger.info(
+                f"YT match #{idx + 1}: '{match.get('title')}' [{match.get('channel')}] "
+                f"(diff={match.get('diff', 0):.1f}s, score={match.get('score', 0)}) -> {match.get('url')}",
+                tag="MATCH",
+            )
+            on_progress(0.1, tr("dl_found_yt", diff=match["diff"]))
+            try:
+                return _download_with_match(
+                    match,
+                    meta,
+                    dest_dir,
+                    cover,
+                    reason,
+                    on_progress,
+                    "yt_fallback",
+                    audio_format=audio_format,
+                    subscriber_hq=subscriber_hq,
+                )
+            except Exception as e:
+                yt_err = e
+                logger.warn(f"YT candidate #{idx + 1} failed ({match.get('url')}): {e}", tag="MATCH")
+                # Если YouTube недоступен целиком по сети — сразу переходим к открытым площадкам без ожидания
+                if _is_yt_network_or_block_error(e) and not _is_yt_auth_error(e):
+                    break
+
+    # При включённом HQ-режиме подписчика пробуем Яндекс Музыку (работает в РФ без VPN при наличии Плюса в браузере)
+    if subscriber_hq:
+        try:
+            ym_hit = find_yandex_music_match(meta)
+        except Exception:
+            ym_hit = None
+        if ym_hit:
+            logger.info(
+                f"HQ subscriber match (Яндекс Музыка): '{ym_hit.get('title')}' (diff={ym_hit.get('diff', 0):.1f}s) -> {ym_hit.get('webpage_url')}",
+                tag="MATCH",
+            )
+            on_progress(0.10, tr("dl_found_alt", provider=ym_hit["provider"], diff=ym_hit["diff"]))
+            try:
+                return _download_with_match(
+                    ym_hit,
+                    meta,
+                    dest_dir,
+                    cover,
+                    reason,
+                    on_progress,
+                    "alt_fallback",
+                    audio_format=audio_format,
+                    subscriber_hq=subscriber_hq,
+                )
+            except Exception as e:
+                logger.warn(f"Yandex Music HQ attempt skipped ({ym_hit.get('webpage_url')}): {e}", tag="MATCH")
+
+    # Запасной каскад по открытым источникам (только строгие совпадения длительности ≤ 4 сек)
     on_progress(0.08, tr("dl_searching_alt"))
-    alt = find_alternative_match(meta)
-    if alt:
+    for alt in iter_alternative_matches(meta):
+        logger.info(
+            f"Alt match ({alt.get('provider')}): '{alt.get('title')}' "
+            f"(diff={alt.get('diff', 0):.1f}s) -> {alt.get('webpage_url') or alt.get('url')}",
+            tag="MATCH",
+        )
         on_progress(0.12, tr("dl_found_alt", provider=alt["provider"], diff=alt["diff"]))
         try:
             return _download_with_match(
@@ -1813,8 +2808,10 @@ def _fallback_sc_to_youtube(
                 subscriber_hq=subscriber_hq,
             )
         except Exception as e:
+            logger.warn(f"Alt candidate ({alt.get('provider')}) failed: {e}", tag="MATCH")
             if yt_err is None:
                 yt_err = e
+            continue
 
     if yt_err is not None:
         raise DownloadError(_friendly_error(yt_err)) from yt_err
@@ -1842,103 +2839,155 @@ def _download_youtube(
 ) -> dict:
     """
     Ссылка YouTube → MP3 320 kbps, WAV, AIFF или FLAC.
-    При включённом `subscriber_hq` использует cookies браузера для получения потоков Premium (774/141).
-    Параллельно ищет трек на SoundCloud для обложки 500×500 и тегов.
+    Очищает хвосты автомиксов (`&list=RD...`), использует cookies браузера / резервный клиент при антиботе,
+    и аккуратно обогащает обложку 500×500 и теги с SoundCloud без подмены названия чужим треком.
     """
     on_progress(0.02, tr("dl_yt_resolving"))
+    clean_url = _normalize_youtube_url(url)
     raw_box: dict = {}
     sc_holder: list[Future | None] = [None]
     ext = _yt_codec_for_format(audio_format)
 
-    def _run_yt(cookies_spec: tuple[str] | None):
-        opts = _download_opts(
-            dest_dir,
-            "%(id)s",
-            on_progress,
-            "YouTube: ",
-            cookies_spec,
-            audio_format=audio_format,
-            subscriber_hq=subscriber_hq,
-        )
-        with yt_dlp.YoutubeDL(opts) as ydl:
-            raw = ydl.extract_info(url, download=False, process=False)
-            if raw.get("_type") == "playlist":
-                raise PlaylistDetectedError(url)
-            artist_i, title_i = _clean_yt_title(
-                raw.get("track") or raw.get("title") or "",
-                raw.get("artist") or raw.get("channel") or raw.get("uploader") or "",
+    with _isolated_staging_dir() as staging_dir:
+        def _run_yt(cookies_spec: tuple[str] | None, alt_client: bool = False):
+            _clear_dir_contents(staging_dir)
+            opts = _download_opts(
+                staging_dir,
+                "%(id)s",
+                on_progress,
+                "YouTube: ",
+                cookies_spec,
+                audio_format=audio_format,
+                subscriber_hq=subscriber_hq,
+                alt_player_client=alt_client,
             )
-            dur_i = float(raw.get("duration") or 0)
-            if sc_holder[0] is None and title_i:
-                sc_holder[0] = _pool.submit(find_soundcloud_match, artist_i, title_i, dur_i)
-            raw_box.update(raw=raw, artist=artist_i, title=title_i, duration=dur_i)
-            return ydl.process_ie_result(raw, download=True)
+            with yt_dlp.YoutubeDL(opts) as ydl:
+                raw = ydl.extract_info(clean_url, download=False, process=False)
+                if raw.get("_type") == "playlist":
+                    raise PlaylistDetectedError(url)
+                if raw.get("_type") not in ("url", "url_transparent") and (raw.get("track") or raw.get("title")):
+                    artist_i, title_i = _clean_yt_title(
+                        raw.get("track") or raw.get("title") or "",
+                        raw.get("artist") or raw.get("channel") or raw.get("uploader") or "",
+                    )
+                    dur_i = float(raw.get("duration") or 0)
+                    if sc_holder[0] is None and title_i and dur_i > 0:
+                        sc_holder[0] = _pool.submit(find_soundcloud_match, artist_i, title_i, dur_i)
+                    raw_box.update(raw=raw, artist=artist_i, title=title_i, duration=dur_i)
+                    return ydl.process_ie_result(raw, download=True)
+                return ydl.extract_info(clean_url, download=True)
 
-    try:
-        result = _yt_run_with_cookies(_run_yt, on_progress, prefer_cookies=subscriber_hq)
-    except DownloadError:
-        raise
-    except Exception as e:
-        # Видео заблокировано / YouTube запросил вход → узнаём метаданные через oEmbed и ищем открытую копию
-        artist_oe, title_oe = _yt_oembed(url)
-        if title_oe:
-            match = find_soundcloud_match(artist_oe, title_oe)
-            if match and match.get("permalink_url") and not match.get("restriction"):
-                on_progress(0.08, tr("dl_yt_to_sc", artist=artist_oe, title=title_oe))
-                res = _download_soundcloud(
-                    match["permalink_url"],
-                    dest_dir,
-                    on_progress,
-                    audio_format=audio_format,
-                    subscriber_hq=subscriber_hq,
-                )
-                return {**res, "source": "sc_fallback", "sc_url": match["permalink_url"]}
-            alt_meta = {"title": title_oe, "artist": artist_oe, "artist_aliases": [artist_oe], "duration": 0}
-            alt = find_alternative_match(alt_meta)
-            if alt:
-                on_progress(0.1, tr("dl_found_alt", provider=alt["provider"], diff=0.0))
-                cover_fut = _pool.submit(_fetch_bytes, "")
-                return _download_with_match(
-                    alt,
-                    alt_meta,
-                    dest_dir,
-                    cover_fut,
-                    "",
-                    on_progress,
-                    "alt_fallback",
-                    audio_format=audio_format,
-                    subscriber_hq=subscriber_hq,
-                )
-        raise DownloadError(_friendly_error(e)) from e
+        try:
+            result = _yt_run_with_cookies(
+                _run_yt,
+                on_progress,
+                prefer_cookies=subscriber_hq,
+                alt_client_fn=lambda: _run_yt(None, alt_client=True),
+            )
+        except DownloadError:
+            raise
+        except Exception as e:
+            _clear_dir_contents(staging_dir)
+            # ВАЖНО: если ролик недоступен на YouTube (геоблок/удаление), но название известно из oEmbed —
+            # сначала ищем открытый оригинал на SoundCloud, а если и на SC он под DRM — запускаем открытый каскад
+            # со строгой эталонной длительностью из карточки SoundCloud или Deezer!
+            if not _is_yt_network_or_block_error(e):
+                artist_oe, title_oe = _yt_oembed(clean_url)
+                if title_oe and artist_oe:
+                    match = find_soundcloud_match(artist_oe, title_oe, target_dur=0.0)
+                    if match and match.get("permalink_url") and not match.get("restriction"):
+                        logger.info(
+                            f"YT video unavailable; strict SC fallback: '{artist_oe} - {title_oe}' -> {match['permalink_url']}",
+                            tag="MATCH",
+                        )
+                        on_progress(0.08, tr("dl_yt_to_sc", artist=artist_oe, title=title_oe))
+                        res = _download_soundcloud(
+                            match["permalink_url"],
+                            dest_dir,
+                            on_progress,
+                            audio_format=audio_format,
+                            subscriber_hq=subscriber_hq,
+                        )
+                        return {
+                            **res,
+                            "source": "sc_fallback",
+                            "sc_url": match["permalink_url"],
+                            "source_url": match["permalink_url"],
+                            "origin_url": clean_url,
+                        }
+                    fb_meta = dict(match) if (match and float(match.get("duration") or 0) > 0) else {
+                        "title": title_oe,
+                        "artist": artist_oe,
+                        "artist_aliases": [artist_oe],
+                        "duration": 0.0,
+                        "origin_url": clean_url,
+                        "restriction": tr("restr_geo"),
+                    }
+                    fb_meta["origin_url"] = clean_url
+                    enrich_meta_via_deezer(fb_meta)
+                    if float(fb_meta.get("duration") or 0) > 0:
+                        try:
+                            return _fallback_sc_to_youtube(
+                                fb_meta,
+                                dest_dir,
+                                on_progress,
+                                audio_format=audio_format,
+                                subscriber_hq=subscriber_hq,
+                                skip_youtube=True,
+                            )
+                        except Exception:
+                            pass
+            raise DownloadError(_friendly_error(e)) from e
 
-    raw = raw_box["raw"]
-    artist, title = raw_box["artist"], raw_box["title"]
-    sc_future = sc_holder[0]
+        # Берём метаданные из финального раскрытого `result` (гарантированно не None даже для &list=RD...)
+        info_doc = result if isinstance(result, dict) and (result.get("title") or result.get("track")) else raw_box.get("raw", {})
+        artist, title = _clean_yt_title(
+            info_doc.get("track") or info_doc.get("title") or raw_box.get("title") or "",
+            info_doc.get("artist") or info_doc.get("channel") or info_doc.get("uploader") or raw_box.get("artist") or "",
+        )
+        dur_val = float(info_doc.get("duration") or raw_box.get("duration") or 0.0)
+        vid_id = str(info_doc.get("id") or "track")
+        actual_yt_url = str(info_doc.get("webpage_url") or clean_url).strip()
 
-    src_s, chain_s = _describe_source_stream(result, audio_format)
-    raw_path = _result_path(result, dest_dir / f"{raw.get('id', 'track')}.{ext}")
-    path = _finalize_audio_format(raw_path, audio_format, on_progress, "YouTube: ")
-    try:
-        sc_meta = sc_future.result(timeout=20) if sc_future else None
-    except Exception:
-        sc_meta = None
+        sc_future = sc_holder[0]
+        if sc_future is None and title and dur_val > 0:
+            sc_future = _pool.submit(find_soundcloud_match, artist, title, dur_val)
 
-    if sc_meta:  # трек нашёлся на SoundCloud — берём его «чистые» данные
-        meta = dict(sc_meta)
-    else:        # иначе — данные самого ролика
+        src_s, chain_s = _describe_source_stream(result, audio_format)
+        raw_path = _resolve_staged_file(staging_dir, _result_path(result, staging_dir / f"{vid_id}.{ext}"))
+        staged_final = _finalize_audio_format(raw_path, audio_format, on_progress, "YouTube: ")
+        try:
+            sc_meta = sc_future.result(timeout=15) if sc_future else None
+        except Exception:
+            sc_meta = None
+
+        # Используем обложку 500×500 и доп. теги с SoundCloud ТОЛЬКО при точном совпадении длительности (≤ 3.5 сек),
+        # не подменяя название/артиста скачанного YouTube-трека, если они уже определены из самого ролика.
+        use_sc = bool(sc_meta and float(sc_meta.get("diff", 99.0)) <= 3.5)
         meta = {
-            "title": title,
-            "artist": artist,
-            "album": raw.get("album") or "",
-            "year": str(raw.get("upload_date") or "")[:4],
-            "duration": float(raw_box.get("duration") or 0),
-            "artwork_url": f"https://i.ytimg.com/vi/{raw.get('id')}/hqdefault.jpg",
+            "title": (title or (sc_meta.get("title") if use_sc else "") or vid_id).strip(),
+            "artist": (artist or (sc_meta.get("artist") if use_sc else "") or "").strip(),
+            "album": ((sc_meta.get("album") if use_sc else "") or info_doc.get("album") or "").strip(),
+            "genre": ((sc_meta.get("genre") if use_sc else "") or "").strip(),
+            "label": ((sc_meta.get("label") if use_sc else "") or "").strip(),
+            "isrc": ((sc_meta.get("isrc") if use_sc else "") or "").strip(),
+            "year": ((sc_meta.get("year") if use_sc else "") or str(info_doc.get("upload_date") or "")[:4]).strip(),
+            "duration": dur_val,
+            "artwork_url": (
+                (sc_meta.get("artwork_url") if use_sc else "")
+                or f"https://i.ytimg.com/vi/{vid_id}/hqdefault.jpg"
+            ),
+            "source_url": actual_yt_url,
+            "origin_url": clean_url,
         }
 
-    meta = _apply_blacklist(meta)
-    final = path.with_name(_safe_stem(f"{meta['artist']} - {meta['title']}") + path.suffix)
-    if final != path:
-        path = _safe_replace_file(path, final)  # безопасное переименование со снятием блокировки плеера
+        meta = _apply_blacklist(meta)
+        meta["source_url"] = actual_yt_url
+        meta["origin_url"] = clean_url
+
+        stem_label = f"{meta['artist']} - {meta['title']}" if meta.get("artist") else meta["title"]
+        final_stem = _prepare_safe_stem(dest_dir, _safe_stem(stem_label), audio_format)
+        path = _safe_replace_file(staged_final, dest_dir / f"{final_stem}{staged_final.suffix}")
 
     _enrich_bpm_and_key(path, meta, on_progress)
     on_progress(0.98, tr("dl_writing_tags"))
@@ -1948,7 +2997,9 @@ def _download_youtube(
         "artist": meta["artist"],
         "path": str(path),
         "source": "youtube",
-        "enriched_from_sc": bool(sc_meta),
+        "source_url": actual_yt_url,
+        "origin_url": clean_url,
+        "enriched_from_sc": use_sc,
         "ext": path.suffix.lstrip(".").lower() or config.normalize_audio_format(audio_format),
         "hq_used": bool(subscriber_hq),
         "bpm": meta.get("bpm", ""),
@@ -2109,3 +3160,11 @@ def download(
     except Exception as exc:
         logger.error(f"Download failed for {url}: {exc}", tag="DL")
         raise
+
+
+def shutdown_background_pool() -> None:
+    """Мгновенно отменяет ожидающие задачи пула потоков, чтобы процесс не задерживался при выходе."""
+    try:
+        _pool.shutdown(wait=False, cancel_futures=True)
+    except Exception:
+        pass

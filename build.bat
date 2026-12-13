@@ -17,17 +17,7 @@ rem Параметры PyInstaller:
 rem   --windowed            без чёрного окна консоли
 rem   --collect-all ...     забрать файлы темы CustomTkinter
 rem   --add-binary/--add-data  положить ffmpeg и иконку внутрь сборки
-.venv\Scripts\python.exe -m PyInstaller --noconfirm --clean --windowed --name SCDownloader ^
-  --icon icon.ico ^
-  --collect-all customtkinter ^
-  --hidden-import mutagen.wave ^
-  --hidden-import mutagen.id3 ^
-  --hidden-import mutagen.aiff ^
-  --hidden-import mutagen.flac ^
-  --add-binary "bin\ffmpeg.exe;bin" ^
-  --add-data "icon.ico;." ^
-  --add-data "logo.png;." ^
-  main.py || (pause & exit /b 1)
+.venv\Scripts\python.exe -m PyInstaller --noconfirm --clean SCDownloader.spec || (pause & exit /b 1)
 
 .venv\Scripts\python.exe tools\make_release.py || (pause & exit /b 1)
 pause

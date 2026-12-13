@@ -25,7 +25,7 @@ from typing import Callable
 import customtkinter as ctk
 
 from . import config, icons
-from .fx import bind_tooltip, ease_out_cubic, lerp_color
+from .fx import bind_tooltip, ease_out_cubic, enable_smooth_window_resize, lerp_color
 from .i18n import tr
 
 DEFAULT_GROUPS_RU = ["🌅 Warmup", "🔥 Peak Time", "🌙 Deep / Vibe", "⚡ Переходы", "💡 Идеи"]
@@ -267,7 +267,7 @@ class StickyNoteCard(ctk.CTkFrame):
         self.collapse_btn = ctk.CTkButton(
             self.head,
             text="▸" if self._collapsed else "▾",
-            width=20,
+            width=18,
             height=20,
             corner_radius=5,
             fg_color="transparent",
@@ -276,13 +276,13 @@ class StickyNoteCard(ctk.CTkFrame):
             font=ctk.CTkFont(size=11, weight="bold"),
             command=self.toggle_collapse,
         )
-        self.collapse_btn.pack(side="left", padx=(0, 3))
+        self.collapse_btn.pack(side="left", padx=(0, 2))
 
         cur_grp = note.get("group") or (groups[0] if groups else "💡")
         self.grp_btn = ctk.CTkButton(
             self.head,
             text=f"{cur_grp} ▾",
-            width=108,
+            width=92,
             height=21,
             corner_radius=6,
             fg_color=lerp_color(bg, "#0f1117", 0.35),
@@ -296,7 +296,7 @@ class StickyNoteCard(ctk.CTkFrame):
         # Единый лёгкий Canvas для 5 цветовых кружков вместо 5 отдельных CTkButton
         self.dots_canvas = tk.Canvas(
             self.head,
-            width=66,
+            width=56,
             height=16,
             bg=bg,
             highlightthickness=0,
@@ -314,7 +314,7 @@ class StickyNoteCard(ctk.CTkFrame):
             font=ctk.CTkFont(size=12, weight="bold"),
             cursor="sb_h_double_arrow",
         )
-        self.drag_hint.pack(side="right", padx=(2, 4))
+        self.drag_hint.pack(side="right", padx=(2, 2))
 
         # Контейнер тела заметки (по умолчанию лёгкий CTkLabel; по клику — CTkTextbox)
         self.body_frame = ctk.CTkFrame(
@@ -322,6 +322,7 @@ class StickyNoteCard(ctk.CTkFrame):
             fg_color=lerp_color(bg, "#0f1117", 0.30),
             corner_radius=7,
         )
+        self.body_frame.pack_propagate(False)
         if not self._collapsed:
             self.body_frame.pack(fill="both", expand=True, padx=8, pady=(0, 8))
 
@@ -332,7 +333,7 @@ class StickyNoteCard(ctk.CTkFrame):
             font=ctk.CTkFont(family="Segoe UI", size=12),
             justify="left",
             anchor="nw",
-            wraplength=max(160, int(wrap_px)),
+            wraplength=max(140, int(wrap_px)),
             cursor="xterm",
         )
         self.preview_lbl.pack(fill="both", expand=True, padx=8, pady=6)
@@ -362,6 +363,15 @@ class StickyNoteCard(ctk.CTkFrame):
         if len(lines) > 4:
             return "\n".join(lines[:4]) + "…"
         return raw if len(raw) <= 210 else raw[:208] + "…"
+
+    def apply_language(self, lang: str) -> None:
+        """Обновляет язык стикера на месте без пересоздания виджетов."""
+        self.lang = lang
+        if self.textbox is None and not str(self.note.get("text") or "").strip():
+            try:
+                self.preview_lbl.configure(text=self._display_text())
+            except tk.TclError:
+                pass
 
     def activate_editor(self) -> None:
         """Лениво создаёт CTkTextbox только когда пользователь кликнул для ввода текста."""
@@ -501,9 +511,9 @@ class StickyNoteCard(ctk.CTkFrame):
         active = self.note.get("color") or "amber"
         for i, ck in enumerate(NOTE_COLOR_ORDER):
             _, _, dot_col = NOTE_COLORS[ck]
-            cx = 7 + i * 13
+            cx = 6 + i * 11
             cy = 8
-            r = 4.5
+            r = 4.0
             outline = "#ffffff" if ck == active else ""
             width = 1.5 if ck == active else 0
             self.dots_canvas.create_oval(
@@ -511,7 +521,7 @@ class StickyNoteCard(ctk.CTkFrame):
             )
 
     def _on_dots_click(self, e) -> None:
-        idx = int(e.x // 13)
+        idx = int(max(0, e.x - 1) // 11)
         if 0 <= idx < len(NOTE_COLOR_ORDER):
             self._set_color(NOTE_COLOR_ORDER[idx])
 
@@ -691,9 +701,11 @@ class DJNotesPanel(ctk.CTkFrame):
     """
 
     PAGE_SIZE = 20
+    MIN_WIDTH = 254
+    MAX_WIDTH = 580
 
     def __init__(self, master, lang: str = "ru", width: int = 324):
-        clamped_w = max(250, min(580, int(width)))
+        clamped_w = max(self.MIN_WIDTH, min(self.MAX_WIDTH, int(width)))
         super().__init__(
             master,
             width=clamped_w,
@@ -705,6 +717,7 @@ class DJNotesPanel(ctk.CTkFrame):
         self.pack_propagate(False)
         self.lang = lang
         self._panel_width = clamped_w
+        self._last_wrap_w = clamped_w
         self._data = load_notes_data(lang)
         self._filter_group = "__all__"
         self._sort_mode = "group"  # 'group' | 'newest' | 'color'
@@ -715,6 +728,9 @@ class DJNotesPanel(ctk.CTkFrame):
         self._last_added_id: str | None = None
         self._focus_added_id: str | None = None
         self._suppress_cb = False
+        self._empty_lbl: ctk.CTkLabel | None = None
+        self._more_btn: ctk.CTkButton | None = None
+        self._more_remaining: int = 0
 
         # Гарантируем, что папка с .txt заметками сразу актуальна для открытия в Проводнике
         sync_notes_to_explorer_dir(self._data)
@@ -737,7 +753,7 @@ class DJNotesPanel(ctk.CTkFrame):
         self.open_dir_btn = ctk.CTkButton(
             top,
             text=tr("notes_open_dir_btn", self.lang),
-            width=32,
+            width=30,
             height=26,
             corner_radius=7,
             fg_color="#102a2a",
@@ -748,12 +764,12 @@ class DJNotesPanel(ctk.CTkFrame):
             font=ctk.CTkFont(size=12, weight="bold"),
             command=self.open_explorer_folder,
         )
-        self.open_dir_btn.pack(side="right", padx=(4, 0))
+        self.open_dir_btn.pack(side="right", padx=(3, 0))
 
         self.save_btn = ctk.CTkButton(
             top,
             text=tr("notes_save_btn", self.lang),
-            width=72,
+            width=64,
             height=26,
             corner_radius=7,
             fg_color="#1e2433",
@@ -764,7 +780,7 @@ class DJNotesPanel(ctk.CTkFrame):
             font=ctk.CTkFont(size=11, weight="bold"),
             command=self.save_now,
         )
-        self.save_btn.pack(side="right", padx=(4, 0))
+        self.save_btn.pack(side="right", padx=(3, 0))
 
         # Компактная оранжевая кнопка со значком «+» (исправление скриншота 5 — никогда не сжимается)
         self._plus_icon = icons.make_plus_icon((13, 13))
@@ -772,7 +788,7 @@ class DJNotesPanel(ctk.CTkFrame):
             top,
             text="",
             image=self._plus_icon,
-            width=30,
+            width=28,
             height=26,
             corner_radius=7,
             fg_color="#ff5500",
@@ -781,7 +797,7 @@ class DJNotesPanel(ctk.CTkFrame):
             border_color="#ff8547",
             command=lambda: self.add_note(focus_editor=True),
         )
-        self.add_btn.pack(side="right", padx=(4, 0))
+        self.add_btn.pack(side="right", padx=(3, 0))
 
         bind_tooltip(self.open_dir_btn, lambda: tr("tip_notes_open_dir", self.lang))
         bind_tooltip(self.save_btn, lambda: tr("tip_notes_save", self.lang))
@@ -794,8 +810,9 @@ class DJNotesPanel(ctk.CTkFrame):
         self.filter_menu = ctk.CTkOptionMenu(
             controls,
             values=self._filter_values(),
-            width=112,
+            width=96,
             height=26,
+            dynamic_resizing=False,
             corner_radius=7,
             fg_color="#222736",
             button_color="#30384d",
@@ -825,14 +842,15 @@ class DJNotesPanel(ctk.CTkFrame):
             font=ctk.CTkFont(size=13, weight="bold"),
             command=self._create_group,
         )
-        self.add_group_btn.pack(side="left", padx=(4, 4))
+        self.add_group_btn.pack(side="left", padx=(3, 3))
         bind_tooltip(self.add_group_btn, lambda: tr("tip_notes_add_group", self.lang))
 
         self.sort_menu = ctk.CTkOptionMenu(
             controls,
             values=self._sort_values(),
-            width=116,
+            width=104,
             height=26,
+            dynamic_resizing=False,
             corner_radius=7,
             fg_color="#222736",
             button_color="#30384d",
@@ -857,6 +875,8 @@ class DJNotesPanel(ctk.CTkFrame):
             text_color="#64748b",
             font=ctk.CTkFont(size=10),
             anchor="w",
+            justify="left",
+            wraplength=max(140, self._panel_width - 28),
         )
         self.hint_lbl.pack(side="left", fill="x", expand=True)
 
@@ -883,6 +903,18 @@ class DJNotesPanel(ctk.CTkFrame):
             scrollbar_button_hover_color="#2c3347",
         )
         self.scroll.pack(fill="both", expand=True, padx=8, pady=(0, 8))
+        self.after_idle(self.apply_clip_styles)
+
+    def apply_clip_styles(self) -> None:
+        """Включает аппаратное Win32-отсечение на панели заметок и внутренних контейнерах прокрутки."""
+        for target in (
+            self,
+            self.scroll,
+            getattr(self.scroll, "_parent_frame", None),
+            getattr(self.scroll, "_parent_canvas", None),
+        ):
+            if target is not None:
+                enable_smooth_window_resize(target)
 
     def _filter_values(self) -> list[str]:
         return [tr("notes_all_groups", self.lang), *self._data["groups"]]
@@ -908,6 +940,7 @@ class DJNotesPanel(ctk.CTkFrame):
         self._visible_limit = self.PAGE_SIZE
         sync_notes_to_explorer_dir(self._data)
         self.apply_language(self.lang)
+        self.render_notes()
 
     def open_explorer_folder(self) -> Path:
         """Сбрасывает несохранённые правки и открывает папку всех заметок в Проводнике."""
@@ -921,6 +954,7 @@ class DJNotesPanel(ctk.CTkFrame):
         return open_notes_in_explorer(self._data)
 
     def apply_language(self, lang: str) -> None:
+        """Мгновенно обновляет язык панели заметок in-place без пересоздания карточек (< 0.5 мс)."""
         self.lang = lang
         self._suppress_cb = True
         try:
@@ -940,7 +974,34 @@ class DJNotesPanel(ctk.CTkFrame):
             self.sort_menu.set(svals[idx])
         finally:
             self._suppress_cb = False
-        self.render_notes()
+
+        # Обновляем существующие виджеты списка заметок на месте
+        if self._empty_lbl is not None:
+            try:
+                if self._empty_lbl.winfo_exists():
+                    self._empty_lbl.configure(text=tr("notes_empty", lang))
+                    return
+            except tk.TclError:
+                self._empty_lbl = None
+
+        drop_txt = tr("notes_drop_delete", lang)
+        for child in self.scroll.winfo_children():
+            drop_lbl = getattr(child, "_drop_lbl", None)
+            if drop_lbl is not None:
+                try:
+                    drop_lbl.configure(text=drop_txt)
+                except tk.TclError:
+                    pass
+            card = getattr(child, "_note_card", None)
+            if card is not None:
+                card.apply_language(lang)
+
+        if self._more_btn is not None:
+            try:
+                if self._more_btn.winfo_exists():
+                    self._more_btn.configure(text=tr("notes_show_more", lang, count=self._more_remaining))
+            except tk.TclError:
+                self._more_btn = None
 
     def _on_filter_change(self, choice: str) -> None:
         if self._suppress_cb:
@@ -1004,14 +1065,16 @@ class DJNotesPanel(ctk.CTkFrame):
         slot.pack(**pack_kw)
         slot.pack_propagate(False)
 
-        ctk.CTkLabel(
+        drop_lbl = ctk.CTkLabel(
             slot,
             text=tr("notes_drop_delete", self.lang),
             text_color="#fca5a5",
             font=ctk.CTkFont(size=11, weight="bold"),
-        ).place(relx=0.5, rely=0.5, anchor="center")
+        )
+        drop_lbl.place(relx=0.5, rely=0.5, anchor="center")
+        slot._drop_lbl = drop_lbl
 
-        StickyNoteCard(
+        card = StickyNoteCard(
             slot,
             note=note,
             groups=self._data["groups"],
@@ -1020,21 +1083,56 @@ class DJNotesPanel(ctk.CTkFrame):
             lang=self.lang,
             animate_in=animate_in,
             auto_focus_editor=auto_focus_editor,
-            wrap_px=max(170, self._panel_width - 68),
+            wrap_px=max(140, self._panel_width - 84),
         )
+        slot._note_card = card
         return slot
+
+    def _sync_hint_wrap(self) -> None:
+        """Обновляет ширину переноса подсказки с учётом текущей ширины панели и кнопки «Отменить»."""
+        try:
+            undo_pad = 112 if self.undo_btn.winfo_manager() else 28
+            self.hint_lbl.configure(wraplength=max(140, self._panel_width - undo_pad))
+        except tk.TclError:
+            pass
+
+    def _sync_scroll_inner_width(self, *, update_region: bool = False) -> None:
+        """Синхронизирует ширину внутреннего окна `CTkScrollableFrame` с шириной канваса."""
+        try:
+            canvas = getattr(self.scroll, "_parent_canvas", None)
+            win_id = getattr(self.scroll, "_create_window_id", None)
+            if canvas is None or win_id is None:
+                return
+            cw = int(canvas.winfo_width())
+            if cw > 20:
+                canvas.itemconfigure(win_id, width=cw)
+            if update_region:
+                bbox = canvas.bbox("all")
+                if bbox is not None:
+                    canvas.configure(scrollregion=bbox)
+        except tk.TclError:
+            pass
 
     def set_panel_width(self, width: int, *, finalize: bool = False) -> int:
         """
         Плавное изменение ширины правой панели DJ-заметок при перетаскивании сплиттера:
-        во время движения мыши меняет только геометрию рамки (< 0.1 мс), а перенос строк
-        в карточках пересчитывает один раз при отпускании (`finalize=True`).
+        во время перетаскивания периодически обновляет перенос строк и ширину скролл-канваса,
+        а при `finalize=True` финализирует перенос и `scrollregion`.
         """
-        clamped = max(254, min(580, int(width)))
+        clamped = max(self.MIN_WIDTH, min(self.MAX_WIDTH, int(width)))
         self._panel_width = clamped
         self.configure(width=clamped)
-        if finalize:
-            wrap_px = max(170, clamped - 68)
+
+        if finalize or abs(clamped - self._last_wrap_w) >= 4:
+            self._last_wrap_w = clamped
+            self._sync_hint_wrap()
+            if self._empty_lbl is not None:
+                try:
+                    if self._empty_lbl.winfo_exists():
+                        self._empty_lbl.configure(wraplength=max(160, clamped - 48))
+                except tk.TclError:
+                    pass
+            wrap_px = max(140, clamped - 84)
             for slot in self.scroll.winfo_children():
                 if isinstance(slot, ctk.CTkFrame):
                     for child in slot.winfo_children():
@@ -1043,6 +1141,7 @@ class DJNotesPanel(ctk.CTkFrame):
                                 child.preview_lbl.configure(wraplength=wrap_px)
                             except tk.TclError:
                                 pass
+        self._sync_scroll_inner_width(update_region=finalize)
         return clamped
 
     def add_note(
@@ -1147,6 +1246,7 @@ class DJNotesPanel(ctk.CTkFrame):
                 pass
         if not self.undo_btn.winfo_manager():
             self.undo_btn.pack(side="right")
+            self._sync_hint_wrap()
         self._undo_timer = self.after(5000, self._hide_undo)
 
         def _collapse(h: int = start_h) -> None:
@@ -1173,6 +1273,7 @@ class DJNotesPanel(ctk.CTkFrame):
         try:
             if self.undo_btn.winfo_manager():
                 self.undo_btn.pack_forget()
+                self._sync_hint_wrap()
         except tk.TclError:
             pass
 
@@ -1217,19 +1318,23 @@ class DJNotesPanel(ctk.CTkFrame):
         self.render_notes()
 
     def render_notes(self) -> None:
+        self._empty_lbl = None
+        self._more_btn = None
+        self._more_remaining = 0
         for child in list(self.scroll.winfo_children()):
             child.destroy()
 
         all_items = self._filtered_notes()
         if not all_items:
-            ctk.CTkLabel(
+            self._empty_lbl = ctk.CTkLabel(
                 self.scroll,
                 text=tr("notes_empty", self.lang),
                 text_color="#64748b",
                 font=ctk.CTkFont(size=12),
                 justify="center",
-                wraplength=250,
-            ).pack(pady=36, padx=12)
+                wraplength=max(160, self._panel_width - 48),
+            )
+            self._empty_lbl.pack(pady=36, padx=12)
             return
 
         animate_id = self._last_added_id
@@ -1248,7 +1353,8 @@ class DJNotesPanel(ctk.CTkFrame):
             )
 
         if remaining > 0:
-            ctk.CTkButton(
+            self._more_remaining = remaining
+            self._more_btn = ctk.CTkButton(
                 self.scroll,
                 text=tr("notes_show_more", self.lang, count=remaining),
                 height=28,
@@ -1258,4 +1364,5 @@ class DJNotesPanel(ctk.CTkFrame):
                 text_color="#94a3b8",
                 font=ctk.CTkFont(size=11, weight="bold"),
                 command=self._load_more,
-            ).pack(fill="x", padx=4, pady=(2, 6))
+            )
+            self._more_btn.pack(fill="x", padx=4, pady=(2, 6))

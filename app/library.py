@@ -12,10 +12,11 @@ import time
 from mutagen import File as MutagenFile
 from mutagen.aiff import AIFF
 from mutagen.flac import FLAC
-from mutagen.id3 import ID3
+from mutagen.id3 import ID3, ID3NoHeaderError, TBPM, TKEY
 from mutagen.wave import WAVE
 from send2trash import send2trash
 
+from . import audio_analysis, config
 from .i18n import tr
 
 # Строго форматы интерфейса: MP3, WAV, FLAC, AIFF
@@ -50,6 +51,74 @@ def clean_name(name: str) -> str:
 def subfolders(folder: Path) -> list[Path]:
     """Список подпапок, отсортированный по алфавиту."""
     return sorted((p for p in folder.iterdir() if p.is_dir()), key=lambda p: p.name.lower())
+
+
+def extract_source_urls(path: Path) -> tuple[str, str]:
+    """
+    Читает вшитые ссылки `(source_url, origin_url)` непосредственно из аудиотегов
+    `.mp3`, `.wav`, `.aiff` или `.flac` (работает даже после очистки истории или переноса файла).
+    """
+    if not path or not path.is_file():
+        return ("", "")
+    ext = path.suffix.lower()
+    src_u, org_u = "", ""
+    try:
+        if ext == ".flac":
+            fl = FLAC(str(path))
+            for k in ("SOURCE_URL", "WEBSITE", "WOAS"):
+                if k in fl and fl[k]:
+                    src_u = str(fl[k][0]).strip()
+                    break
+            if "ORIGIN_URL" in fl and fl["ORIGIN_URL"]:
+                org_u = str(fl["ORIGIN_URL"][0]).strip()
+            return (src_u or org_u, org_u or src_u)
+
+        if ext == ".wav":
+            tags = WAVE(str(path)).tags
+        elif ext in (".aiff", ".aif"):
+            tags = AIFF(str(path)).tags
+        elif ext == ".mp3":
+            tags = ID3(str(path))
+        else:
+            return ("", "")
+
+        if tags:
+            for frame in tags.getall("TXXX"):
+                desc = str(getattr(frame, "desc", "") or "").upper()
+                txt = str(frame.text[0]).strip() if getattr(frame, "text", None) else ""
+                if desc == "SOURCE_URL" and txt:
+                    src_u = txt
+                elif desc == "ORIGIN_URL" and txt:
+                    org_u = txt
+            if not src_u:
+                woas = tags.getall("WOAS")
+                if woas and getattr(woas[0], "url", None):
+                    src_u = str(woas[0].url).strip()
+    except Exception:
+        return ("", "")
+    return (src_u or org_u, org_u or src_u)
+
+
+def provider_name_for_url(url: str) -> str:
+    """Определяет человекочитаемое имя площадки по URL источника."""
+    low = (url or "").lower()
+    if "soundcloud.com" in low or "snd.sc" in low:
+        return "SoundCloud"
+    if "youtube.com" in low or "youtu.be" in low:
+        return "YouTube"
+    if "audius.co" in low:
+        return "Audius"
+    if "bandcamp.com" in low:
+        return "Bandcamp"
+    if "hearthis.at" in low or "hearthis.app" in low:
+        return "Hearthis.at"
+    if "dailymotion.com" in low or "dai.ly" in low:
+        return "Dailymotion"
+    if "rutube.ru" in low:
+        return "Rutube"
+    if "music.yandex." in low:
+        return "Yandex Music" if config.get_lang() == "en" else "Яндекс Музыка"
+    return ""
 
 
 def extract_cover_bytes(path: Path) -> bytes | None:
@@ -213,10 +282,18 @@ def _audio_info(path: Path, mtime: float, size: int) -> tuple[str, str, int, int
             tags = getattr(audio, "tags", None)
             raw_bpm = _read_tag_str(tags, "TBPM", "bpm", "BPM", "tmpo")
             bpm_int = 0
+            bpm_disp = "—"
             if raw_bpm:
-                m = re.search(r"\d+", raw_bpm)
+                m = re.search(r"\d+(?:\.\d+)?", raw_bpm.replace(",", "."))
                 if m:
-                    bpm_int = int(m.group(0))
+                    val_f = float(m.group(0))
+                    bpm_int = int(round(val_f))
+                    if bpm_int > 0:
+                        bpm_disp = (
+                            str(bpm_int)
+                            if abs(val_f - bpm_int) < 0.05
+                            else f"{val_f:.1f}".rstrip("0").rstrip(".")
+                        )
             raw_key = _read_tag_str(tags, "TKEY", "initialkey", "INITIALKEY", "key")
             br_str = f"{ext_lbl} · {kbps}k" if ext_lbl in ("WAV", "AIFF", "FLAC") and kbps else (
                 f"{kbps} kbps" if kbps else (ext_lbl or "—")
@@ -226,7 +303,7 @@ def _audio_info(path: Path, mtime: float, size: int) -> tuple[str, str, int, int
                 br_str,
                 sec,
                 kbps,
-                str(bpm_int) if bpm_int else "—",
+                bpm_disp,
                 bpm_int,
                 raw_key or "—",
             )
@@ -234,6 +311,104 @@ def _audio_info(path: Path, mtime: float, size: int) -> tuple[str, str, int, int
         pass
     _info_cache[key] = result
     return result
+
+
+def invalidate_track_cache(path: Path) -> None:
+    """Сбрасывает кэшированные метаданные для указанного файла трека."""
+    target = str(path)
+    for k in [k for k in _info_cache if k[0] == target]:
+        _info_cache.pop(k, None)
+
+
+def update_track_bpm_key(
+    path: Path,
+    bpm: str | int | float | None,
+    key: str | None,
+) -> tuple[str, str]:
+    """
+    Безопасно обновляет ТОЛЬКО теги BPM (`TBPM`/`BPM`) и тональности (`TKEY`/`INITIALKEY`)
+    в файле `.mp3`, `.wav`, `.aiff` или `.flac`, не затрагивая обложку, `SOURCE_URL` и остальные теги.
+    Возвращает кортеж `(нормализованный_bpm, нормализованный_key)`.
+    """
+    if not path or not path.is_file():
+        raise LibraryError(tr("err_404"))
+    ext = path.suffix.lower()
+    if ext not in AUDIO_EXT:
+        raise LibraryError(tr("lib_bad_name"))
+
+    # Валидация и форматирование BPM
+    raw_bpm = "" if bpm is None else str(bpm).strip()
+    if not raw_bpm or raw_bpm in ("—", "-", "0", "0.0"):
+        bpm_clean = ""
+    else:
+        try:
+            bf = float(raw_bpm.replace(",", "."))
+        except ValueError as exc:
+            raise LibraryError(tr("bpm_invalid_value")) from exc
+        if not (30.0 <= bf <= 300.0):
+            raise LibraryError(tr("bpm_invalid_value"))
+        bpm_clean = (
+            str(int(round(bf)))
+            if abs(bf - round(bf)) < 0.05
+            else f"{bf:.1f}".rstrip("0").rstrip(".")
+        )
+
+    # Нормализация тональности (приводим к Camelot, если распознаётся)
+    raw_k = (key or "").strip()
+    if not raw_k or raw_k in ("—", "-"):
+        key_clean = ""
+    else:
+        cam = audio_analysis.normalize_to_camelot(raw_k)
+        key_clean = cam if cam else raw_k[:12]
+
+    try:
+        if ext == ".flac":
+            fl = FLAC(str(path))
+            if bpm_clean:
+                fl["BPM"] = [bpm_clean]
+            else:
+                fl.pop("BPM", None)
+                fl.pop("bpm", None)
+            if key_clean:
+                fl["INITIALKEY"] = [key_clean]
+            else:
+                fl.pop("INITIALKEY", None)
+                fl.pop("initialkey", None)
+            fl.save()
+        else:
+            cf = None
+            if ext == ".wav":
+                cf = WAVE(str(path))
+                if cf.tags is None:
+                    cf.add_tags()
+                tags = cf.tags
+            elif ext in (".aiff", ".aif"):
+                cf = AIFF(str(path))
+                if cf.tags is None:
+                    cf.add_tags()
+                tags = cf.tags
+            else:
+                try:
+                    tags = ID3(str(path))
+                except ID3NoHeaderError:
+                    tags = ID3()
+
+            tags.delall("TBPM")
+            if bpm_clean:
+                tags.add(TBPM(encoding=3, text=bpm_clean))
+            tags.delall("TKEY")
+            if key_clean:
+                tags.add(TKEY(encoding=3, text=key_clean))
+
+            if cf is not None:
+                cf.save(v2_version=3)
+            else:
+                tags.save(str(path), v2_version=3)
+    except Exception as exc:
+        raise LibraryError(str(exc)) from exc
+
+    invalidate_track_cache(path)
+    return bpm_clean, key_clean
 
 
 def tracks(folder: Path) -> list[dict]:

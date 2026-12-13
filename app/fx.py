@@ -11,12 +11,15 @@ fx.py — визуальные эффекты, плавные анимации, 
   • bind_tooltip — компактные подсказки при наведении;
   • play_close_sparkles — рассыпание окна в набор разноцветных искорок при закрытии.
 """
+import contextlib
 import ctypes
 import ctypes.wintypes as wt
 import math
 import random
 import sys
+import time
 import tkinter as tk
+import weakref
 from typing import Callable
 
 import customtkinter as ctk
@@ -58,17 +61,57 @@ _BLUE_SPARKLE_PALETTE = (
 )
 
 _GWL_STYLE = -16
+_GWLP_WNDPROC = -4
 _WS_CLIPCHILDREN = 0x02000000
+_WS_CLIPSIBLINGS = 0x04000000
+
+_WM_DESTROY = 0x0002
+_WM_SETREDRAW = 0x000B
+_WM_WINDOWPOSCHANGING = 0x0046
+_WM_TIMER = 0x0113
+_SWP_NOSIZE = 0x0001
+_RDW_INVALIDATE = 0x0001
+_RDW_ALLCHILDREN = 0x0080
+_RDW_UPDATENOW = 0x0100
+_RESIZE_COALESCE_TIMER_ID = 9911
+_RESIZE_COALESCE_MS = 20
+_WINDOWPOS_FLAGS_OFFSET = 2 * ctypes.sizeof(ctypes.c_void_p) + 16
+
+_WIN32_RESIZE_SUBCLASSES: dict[int, dict] = {}
+_TOP_TO_OUTER_HWND: dict[int, int] = {}
+_U32_SUBCLASS = None
 
 _CTK_SCHEDULER_INSTALLED = False
-_CTK_DIRTY_WIDGETS: set = set()
+_CTK_DIRTY_WIDGETS: weakref.WeakSet = weakref.WeakSet()
+_CTK_COLOR_DIRTY_WIDGETS: weakref.WeakSet = weakref.WeakSet()
+_CTK_DEFERRED_HIDDEN: weakref.WeakSet = weakref.WeakSet()
+_CTK_DEFERRED_COLOR: weakref.WeakSet = weakref.WeakSet()
 _CTK_BATCH_FLUSHING = False
 _CTK_FLUSH_AFTER_ID: str | None = None
 _CTK_FLUSH_HOST: tk.Misc | None = None
+_CTK_RESIZE_ACTIVE = False
+
+
+def _is_ctk_defer_active() -> bool:
+    """Возвращает True, пока активен пакетный кадр, ожидание батча или ресайз/перетаскивание."""
+    return _CTK_BATCH_FLUSHING or (_CTK_FLUSH_AFTER_ID is not None) or _CTK_RESIZE_ACTIVE
+
+
+def set_ctk_resize_active(active: bool) -> None:
+    """Управляет флагом активного ресайза окна или перетаскивания разделителя."""
+    global _CTK_RESIZE_ACTIVE
+    _CTK_RESIZE_ACTIVE = bool(active)
+    if not _CTK_RESIZE_ACTIVE and _CTK_DIRTY_WIDGETS and _CTK_FLUSH_AFTER_ID is None:
+        flush_ctk_redraw_batch()
+
+
+def is_ctk_resize_active() -> bool:
+    """Возвращает текущее состояние флага активного ресайза/перетаскивания."""
+    return _CTK_RESIZE_ACTIVE
 
 
 class _DeferredIdleCanvasProxy:
-    """Прокси холста CustomTkinter, подавляющий каскадный `update_idletasks()` внутри пакетного кадра."""
+    """Прокси холста CustomTkinter, подавляющий каскадный `update_idletasks()` во время ресайза и пакетного кадра."""
 
     __slots__ = ("_c",)
 
@@ -76,11 +119,82 @@ class _DeferredIdleCanvasProxy:
         self._c = canvas
 
     def update_idletasks(self) -> None:
-        if not _CTK_BATCH_FLUSHING:
+        if not _is_ctk_defer_active():
             self._c.update_idletasks()
 
     def __getattr__(self, name: str):
         return getattr(self._c, name)
+
+
+def _bind_flush_host(widget: tk.Misc | None) -> tk.Misc | None:
+    """Лениво привязывает корневое Tk-окно для планирования `after()` пакетной перерисовки."""
+    global _CTK_FLUSH_HOST
+    if _CTK_FLUSH_HOST is not None:
+        try:
+            if _CTK_FLUSH_HOST.winfo_exists():
+                return _CTK_FLUSH_HOST
+        except Exception:
+            pass
+        _CTK_FLUSH_HOST = None
+    if widget is None:
+        return None
+    try:
+        top = widget.winfo_toplevel()
+        if top is not None and top.winfo_exists():
+            _CTK_FLUSH_HOST = top
+            return top
+    except Exception:
+        pass
+    return None
+
+
+def _schedule_ctk_batch_flush(widget: tk.Misc | None = None) -> None:
+    """Планирует отложенный сброс накопленных перерисовок CustomTkinter (не сбрасывая активный таймер)."""
+    global _CTK_FLUSH_AFTER_ID
+    if _CTK_FLUSH_AFTER_ID is not None:
+        return
+    top = _bind_flush_host(widget)
+    if top is not None:
+        try:
+            _CTK_FLUSH_AFTER_ID = top.after(14, flush_ctk_redraw_batch)
+            return
+        except Exception:
+            _CTK_FLUSH_AFTER_ID = None
+    flush_ctk_redraw_batch()
+
+
+def _on_deferred_widget_map(event) -> None:
+    """Дорисовывает виджет CustomTkinter, пропустивший перерисовку в скрытом состоянии, при его показе."""
+    w = getattr(event, "widget", None)
+    if w is None or w not in _CTK_DEFERRED_HIDDEN:
+        return
+    _CTK_DEFERRED_HIDDEN.discard(w)
+    need_color = w in _CTK_DEFERRED_COLOR
+    _CTK_DEFERRED_COLOR.discard(w)
+    try:
+        if not w.winfo_exists() or not w.winfo_ismapped():
+            return
+        ww = int(w.winfo_width())
+        wh = int(w.winfo_height())
+        if ww > 1 and wh > 1 and hasattr(w, "_reverse_widget_scaling"):
+            w._current_width = w._reverse_widget_scaling(ww)
+            w._current_height = w._reverse_widget_scaling(wh)
+        w._draw(no_color_updates=not need_color)
+    except Exception:
+        pass
+
+
+def _mark_deferred_hidden(widget: tk.Misc, *, need_color: bool = False) -> None:
+    """Запоминает скрытый виджет для перерисовки при первом `<Map>` без потери актуального размера."""
+    _CTK_DEFERRED_HIDDEN.add(widget)
+    if need_color:
+        _CTK_DEFERRED_COLOR.add(widget)
+    if not getattr(widget, "_fx_map_bound", False):
+        try:
+            widget._fx_map_bound = True
+            tk.Misc.bind(widget, "<Map>", _on_deferred_widget_map, add="+")
+        except Exception:
+            pass
 
 
 def flush_ctk_redraw_batch() -> None:
@@ -97,25 +211,34 @@ def flush_ctk_redraw_batch() -> None:
     _CTK_BATCH_FLUSHING = True
     try:
         batch = list(_CTK_DIRTY_WIDGETS)
+        color_batch = set(_CTK_COLOR_DIRTY_WIDGETS)
         _CTK_DIRTY_WIDGETS.clear()
+        _CTK_COLOR_DIRTY_WIDGETS.clear()
         for w in batch:
+            need_color = w in color_batch
             try:
-                if w.winfo_exists():
-                    w._draw(no_color_updates=True)
+                if not w.winfo_exists():
+                    continue
+                if not w.winfo_ismapped():
+                    _mark_deferred_hidden(w, need_color=need_color)
+                    continue
+                w._draw(no_color_updates=not need_color)
             except Exception:
                 pass
     finally:
         _CTK_BATCH_FLUSHING = False
 
 
-def _install_ctk_smooth_resize_scheduler(host: tk.Misc) -> None:
+def install_ctk_smooth_resize_scheduler(host: tk.Misc | None = None) -> None:
     """
-    Устанавливает пакетное 70-Гц коалесцирование перерисовок CustomTkinter при масштабировании окна и разделов.
-    Устраняет 50+ вложенных каскадных вызовов `update_idletasks()` в `CTkScrollbar._draw` и `CTkOptionMenu._draw`,
-    ускоряя ресайз главного окна более чем в 8 раз (с ~250 мс до ~28 мс на кадр).
+    Устанавливает пакетное коалесцирование перерисовок CustomTkinter при масштабировании окна и разделов.
+    Поддерживает ранний вызов до `super().__init__()` с ленивой привязкой `_CTK_FLUSH_HOST`,
+    подавляет каскадные `update_idletasks()` в `CTkScrollbar._draw` и `CTkOptionMenu._draw`
+    и включает быстрый пропуск перерисовки для прозрачных `CTkFrame`/`CTkLabel` без рамки.
     """
-    global _CTK_SCHEDULER_INSTALLED, _CTK_FLUSH_HOST
-    _CTK_FLUSH_HOST = host.winfo_toplevel()
+    global _CTK_SCHEDULER_INSTALLED
+    if host is not None:
+        _bind_flush_host(host)
     if _CTK_SCHEDULER_INSTALLED:
         return
     _CTK_SCHEDULER_INSTALLED = True
@@ -127,10 +250,28 @@ def _install_ctk_smooth_resize_scheduler(host: tk.Misc) -> None:
 
     orig_sb_draw = ctk.CTkScrollbar._draw
     orig_om_draw = ctk.CTkOptionMenu._draw
+    orig_frame_draw = ctk.CTkFrame._draw
+    orig_label_draw = ctk.CTkLabel._draw
 
     def _wrapped_sb_draw(self, no_color_updates=False):
+        if (
+            not _CTK_BATCH_FLUSHING
+            and (_CTK_RESIZE_ACTIVE or _CTK_FLUSH_AFTER_ID is not None)
+        ):
+            try:
+                if self.winfo_exists():
+                    if self.winfo_ismapped():
+                        _CTK_DIRTY_WIDGETS.add(self)
+                        if not no_color_updates:
+                            _CTK_COLOR_DIRTY_WIDGETS.add(self)
+                        _schedule_ctk_batch_flush(self)
+                        return
+                    _mark_deferred_hidden(self, need_color=not no_color_updates)
+                    return
+            except Exception:
+                pass
         raw_c = self._canvas
-        if _CTK_BATCH_FLUSHING:
+        if _is_ctk_defer_active():
             self._canvas = _DeferredIdleCanvasProxy(raw_c)
         try:
             return orig_sb_draw(self, no_color_updates)
@@ -139,44 +280,64 @@ def _install_ctk_smooth_resize_scheduler(host: tk.Misc) -> None:
 
     def _wrapped_om_draw(self, no_color_updates=False):
         raw_c = self._canvas
-        if _CTK_BATCH_FLUSHING:
+        if _is_ctk_defer_active():
             self._canvas = _DeferredIdleCanvasProxy(raw_c)
         try:
             return orig_om_draw(self, no_color_updates)
         finally:
             self._canvas = raw_c
 
+    def _fast_frame_draw(self, no_color_updates=False):
+        if (
+            no_color_updates
+            and getattr(self, "_fg_color", None) == "transparent"
+            and not getattr(self, "_border_width", 0)
+            and getattr(self, "_background_corner_colors", None) is None
+        ):
+            return
+        return orig_frame_draw(self, no_color_updates)
+
+    def _fast_label_draw(self, no_color_updates=False):
+        if (
+            no_color_updates
+            and getattr(self, "_fg_color", None) == "transparent"
+            and not getattr(self, "_border_width", 0)
+            and getattr(self, "_background_corner_colors", None) is None
+        ):
+            return
+        return orig_label_draw(self, no_color_updates)
+
     def _coalesced_update_dimensions_event(self, event):
-        global _CTK_FLUSH_AFTER_ID
+        _bind_flush_host(getattr(event, "widget", None) or self)
         new_w = self._reverse_widget_scaling(event.width)
         new_h = self._reverse_widget_scaling(event.height)
         if round(self._current_width) != round(new_w) or round(self._current_height) != round(new_h):
+            try:
+                mapped = bool(self.winfo_ismapped())
+            except Exception:
+                mapped = True
+            if not mapped:
+                # Не перезаписываем _current_width/_current_height у скрытого виджета, чтобы не потерять перерисовку при показе
+                _mark_deferred_hidden(self, need_color=False)
+                return
             self._current_width = new_w
             self._current_height = new_h
             _CTK_DIRTY_WIDGETS.add(self)
-            top = _CTK_FLUSH_HOST
-            if top is not None and _CTK_FLUSH_AFTER_ID is None:
-                try:
-                    _CTK_FLUSH_AFTER_ID = top.after(14, flush_ctk_redraw_batch)
-                except Exception:
-                    _CTK_FLUSH_AFTER_ID = None
-                    flush_ctk_redraw_batch()
+            _schedule_ctk_batch_flush(self)
 
     ctk.CTkScrollbar._draw = _wrapped_sb_draw
     ctk.CTkOptionMenu._draw = _wrapped_om_draw
+    ctk.CTkFrame._draw = _fast_frame_draw
+    ctk.CTkLabel._draw = _fast_label_draw
     CTkBaseClass._update_dimensions_event = _coalesced_update_dimensions_event
 
 
-def enable_smooth_window_resize(widget: tk.Misc) -> None:
-    """
-    Добавляет стиль окна Windows `WS_CLIPCHILDREN` на HWND виджета и активирует
-    коалесцирующий планировщик отрисовки CustomTkinter для плавного масштабирования везде.
-    """
-    _install_ctk_smooth_resize_scheduler(widget)
-    if sys.platform != "win32":
-        return
+_install_ctk_smooth_resize_scheduler = install_ctk_smooth_resize_scheduler
+
+
+def _apply_win32_clip_to_hwnd(widget: tk.Misc, *, clip_siblings: bool) -> None:
+    """Устанавливает `WS_CLIPCHILDREN` (и опционально `WS_CLIPSIBLINGS`) на Win32 HWND виджета."""
     try:
-        widget.update_idletasks()
         hwnd = int(widget.winfo_id())
         if not hwnd:
             return
@@ -196,11 +357,222 @@ def enable_smooth_window_resize(widget: tk.Misc) -> None:
             set_style.argtypes = [wt.HWND, ctypes.c_int, ctypes.c_long]
             set_style.restype = ctypes.c_long
 
+        flags = _WS_CLIPCHILDREN | (_WS_CLIPSIBLINGS if clip_siblings else 0)
         cur = get_style(hwnd, _GWL_STYLE)
-        if cur and not (cur & _WS_CLIPCHILDREN):
-            set_style(hwnd, _GWL_STYLE, cur | _WS_CLIPCHILDREN)
+        if cur and (cur & flags) != flags:
+            set_style(hwnd, _GWL_STYLE, cur | flags)
     except Exception:
         pass
+
+
+def enable_smooth_window_resize(
+    widget: tk.Misc,
+    *,
+    clip_siblings: bool = False,
+    include_inner: bool = False,
+) -> None:
+    """
+    Включает стиль окна Windows `WS_CLIPCHILDREN` (и опционально `WS_CLIPSIBLINGS` /
+    внутренние холсты при явном указании, строго без `WS_EX_COMPOSITED`) и активирует
+    коалесцирующий планировщик отрисовки CustomTkinter.
+    """
+    install_ctk_smooth_resize_scheduler(widget)
+    if sys.platform != "win32":
+        return
+    try:
+        widget.update_idletasks()
+        use_siblings = bool(clip_siblings)
+        _apply_win32_clip_to_hwnd(widget, clip_siblings=use_siblings)
+
+        if include_inner:
+            inner_canvas = getattr(widget, "_canvas", None)
+            if isinstance(inner_canvas, tk.Misc):
+                _apply_win32_clip_to_hwnd(inner_canvas, clip_siblings=use_siblings)
+            for attr in ("_parent_frame", "_parent_canvas"):
+                sub = getattr(widget, attr, None)
+                if isinstance(sub, tk.Misc):
+                    _apply_win32_clip_to_hwnd(sub, clip_siblings=use_siblings)
+    except Exception:
+        pass
+
+
+def _get_u32_subclass():
+    """Инициализирует и кэширует WinDLL user32 с явными сигнатурами для сабкласса WNDPROC."""
+    global _U32_SUBCLASS
+    if _U32_SUBCLASS is not None:
+        return _U32_SUBCLASS
+    u32 = ctypes.WinDLL("user32", use_last_error=False)
+    u32.GetParent.argtypes = [wt.HWND]
+    u32.GetParent.restype = wt.HWND
+    u32.IsWindowVisible.argtypes = [wt.HWND]
+    u32.IsWindowVisible.restype = wt.BOOL
+    u32.IsIconic.argtypes = [wt.HWND]
+    u32.IsIconic.restype = wt.BOOL
+    u32.SendMessageW.argtypes = [wt.HWND, wt.UINT, wt.WPARAM, wt.LPARAM]
+    u32.SendMessageW.restype = ctypes.c_ssize_t
+    u32.SetTimer.argtypes = [wt.HWND, wt.WPARAM, wt.UINT, ctypes.c_void_p]
+    u32.SetTimer.restype = wt.WPARAM
+    u32.KillTimer.argtypes = [wt.HWND, wt.WPARAM]
+    u32.KillTimer.restype = wt.BOOL
+    u32.RedrawWindow.argtypes = [wt.HWND, ctypes.c_void_p, ctypes.c_void_p, wt.UINT]
+    u32.RedrawWindow.restype = wt.BOOL
+    u32.CallWindowProcW.argtypes = [ctypes.c_void_p, wt.HWND, wt.UINT, wt.WPARAM, wt.LPARAM]
+    u32.CallWindowProcW.restype = ctypes.c_ssize_t
+    if ctypes.sizeof(ctypes.c_void_p) == 8:
+        u32.SetWindowLongPtrW.argtypes = [wt.HWND, ctypes.c_int, ctypes.c_void_p]
+        u32.SetWindowLongPtrW.restype = ctypes.c_void_p
+    else:
+        u32.SetWindowLongW.argtypes = [wt.HWND, ctypes.c_int, ctypes.c_void_p]
+        u32.SetWindowLongW.restype = ctypes.c_void_p
+    _U32_SUBCLASS = u32
+    return u32
+
+
+def install_win32_resize_coalescer(top_widget: tk.Misc) -> bool:
+    """
+    Устанавливает Win32-коалесцирующий сабкласс WNDPROC на внешнее окно-рамку (`GetParent(top_hwnd)`):
+    на `WM_WINDOWPOSCHANGING` приостанавливает перерисовку (`WM_SETREDRAW(0)`) и ставит
+    таймер `SetTimer(..., 9911, 20, None)`, а по `WM_TIMER` возвращает `WM_SETREDRAW(1)`
+    и обновляет кадр одним проходом `RedrawWindow`. Внутри WNDPROC используются только Win32 API.
+    """
+    if sys.platform != "win32":
+        return False
+    try:
+        top_widget.update_idletasks()
+        top_hwnd = int(top_widget.winfo_id())
+        if not top_hwnd:
+            return False
+        u32 = _get_u32_subclass()
+        outer_hwnd = int(u32.GetParent(top_hwnd) or 0)
+        if not outer_hwnd:
+            return False
+        if outer_hwnd in _WIN32_RESIZE_SUBCLASSES:
+            return True
+
+        set_wndproc = u32.SetWindowLongPtrW if ctypes.sizeof(ctypes.c_void_p) == 8 else u32.SetWindowLongW
+        wndproc_type = ctypes.WINFUNCTYPE(ctypes.c_ssize_t, wt.HWND, wt.UINT, wt.WPARAM, wt.LPARAM)
+
+        state: dict = {
+            "outer_hwnd": outer_hwnd,
+            "top_hwnd": top_hwnd,
+            "orig_wndproc": None,
+            "callback": None,
+            "frozen": False,
+        }
+
+        def _wndproc(hwnd, msg, wp, lp):
+            orig = state["orig_wndproc"]
+            if msg == _WM_WINDOWPOSCHANGING and lp:
+                flags = ctypes.c_uint.from_address(int(lp) + _WINDOWPOS_FLAGS_OFFSET).value
+                if not (flags & _SWP_NOSIZE) and u32.IsWindowVisible(hwnd) and not u32.IsIconic(hwnd):
+                    if not state["frozen"]:
+                        state["frozen"] = True
+                        u32.SendMessageW(top_hwnd, _WM_SETREDRAW, 0, 0)
+                        u32.SetTimer(hwnd, _RESIZE_COALESCE_TIMER_ID, _RESIZE_COALESCE_MS, None)
+            elif msg == _WM_TIMER and wp == _RESIZE_COALESCE_TIMER_ID:
+                u32.KillTimer(hwnd, _RESIZE_COALESCE_TIMER_ID)
+                if state["frozen"]:
+                    state["frozen"] = False
+                    u32.SendMessageW(top_hwnd, _WM_SETREDRAW, 1, 0)
+                    u32.RedrawWindow(
+                        top_hwnd,
+                        None,
+                        None,
+                        _RDW_INVALIDATE | _RDW_ALLCHILDREN | _RDW_UPDATENOW,
+                    )
+                return 0
+            elif msg == _WM_DESTROY:
+                u32.KillTimer(hwnd, _RESIZE_COALESCE_TIMER_ID)
+                if state["frozen"]:
+                    state["frozen"] = False
+                    u32.SendMessageW(top_hwnd, _WM_SETREDRAW, 1, 0)
+                if orig:
+                    set_wndproc(hwnd, _GWLP_WNDPROC, orig)
+                _WIN32_RESIZE_SUBCLASSES.pop(outer_hwnd, None)
+                _TOP_TO_OUTER_HWND.pop(top_hwnd, None)
+                return u32.CallWindowProcW(orig, hwnd, msg, wp, lp)
+            return u32.CallWindowProcW(orig, hwnd, msg, wp, lp)
+
+        cb = wndproc_type(_wndproc)
+        cb_ptr = ctypes.cast(cb, ctypes.c_void_p)
+        orig_ptr = set_wndproc(outer_hwnd, _GWLP_WNDPROC, cb_ptr)
+        if not orig_ptr:
+            return False
+
+        state["orig_wndproc"] = orig_ptr
+        state["callback"] = cb
+        _WIN32_RESIZE_SUBCLASSES[outer_hwnd] = state
+        _TOP_TO_OUTER_HWND[top_hwnd] = outer_hwnd
+        return True
+    except Exception:
+        return False
+
+
+def uninstall_win32_resize_coalescer(top_widget: tk.Misc) -> None:
+    """Корректно снимает Win32-коалесцирующий сабкласс WNDPROC и восстанавливает перерисовку окна."""
+    if sys.platform != "win32":
+        return
+    try:
+        u32 = _get_u32_subclass()
+        top_hwnd = int(top_widget.winfo_id())
+        outer_hwnd = _TOP_TO_OUTER_HWND.pop(top_hwnd, 0)
+        if not outer_hwnd and top_hwnd:
+            outer_hwnd = int(u32.GetParent(top_hwnd) or 0)
+        if not outer_hwnd:
+            return
+        state = _WIN32_RESIZE_SUBCLASSES.pop(outer_hwnd, None)
+        if state is None:
+            return
+        u32.KillTimer(outer_hwnd, _RESIZE_COALESCE_TIMER_ID)
+        if state["frozen"]:
+            state["frozen"] = False
+            u32.SendMessageW(state["top_hwnd"], _WM_SETREDRAW, 1, 0)
+            u32.RedrawWindow(
+                state["top_hwnd"],
+                None,
+                None,
+                _RDW_INVALIDATE | _RDW_ALLCHILDREN | _RDW_UPDATENOW,
+            )
+        orig = state.get("orig_wndproc")
+        if orig:
+            set_wndproc = u32.SetWindowLongPtrW if ctypes.sizeof(ctypes.c_void_p) == 8 else u32.SetWindowLongW
+            set_wndproc(outer_hwnd, _GWLP_WNDPROC, orig)
+    except Exception:
+        pass
+
+
+@contextlib.contextmanager
+def freeze_window_redraw(widget: tk.Misc):
+    """
+    Атомарно приостанавливает промежуточные WM_PAINT при пакетной смене текста/вкладок/панелей
+    на Windows (`WM_SETREDRAW = 0` → обновление виджетов → `flush_ctk_redraw_batch()` → `WM_SETREDRAW = 1`
+    + `RedrawWindow`), чтобы интерфейс перерисовывался за 1 кадр без волн и мигания.
+    Для скрытых (`withdraw()`) окон заморозка не применяется, чтобы не показывать окно преждевременно.
+    """
+    hwnd = 0
+    u32 = None
+    if sys.platform == "win32":
+        try:
+            top = widget.winfo_toplevel()
+            if top.winfo_exists() and top.winfo_viewable():
+                hwnd = int(top.winfo_id())
+                if hwnd:
+                    u32 = ctypes.windll.user32
+                    u32.SendMessageW(hwnd, 0x000B, 0, 0)  # WM_SETREDRAW = FALSE
+        except Exception:
+            hwnd = 0
+            u32 = None
+    try:
+        yield
+    finally:
+        flush_ctk_redraw_batch()
+        if hwnd and u32 is not None:
+            try:
+                u32.SendMessageW(hwnd, 0x000B, 1, 0)  # WM_SETREDRAW = TRUE
+                # RDW_INVALIDATE (0x0001) | RDW_ALLCHILDREN (0x0080) | RDW_UPDATENOW (0x0100)
+                u32.RedrawWindow(hwnd, None, None, 0x0001 | 0x0080 | 0x0100)
+            except Exception:
+                pass
 
 
 def ease_out_cubic(t: float) -> float:
@@ -817,9 +1189,11 @@ def bind_tooltip(
 
 class SplitterBar(tk.Canvas):
     """
-    Сверхплавный интерактивный разделитель секций (120 Гц коалесценция кадров без потери пикселей).
-    Все промежуточные события мыши за кадр суммируются в одну точную транзакцию без рывков.
+    Сверхплавный интерактивный разделитель секций с leading/coalescing троттлингом (<= 16 мс),
+    пересчётом DPI-масштаба и точным выравниванием направляющей линии строго по центру разделителя.
     """
+
+    _DRAG_INTERVAL_S = 0.016  # 16 мс (~60 Гц) для мгновенной синхронизации без голодания таймера
 
     def __init__(
         self,
@@ -852,9 +1226,9 @@ class SplitterBar(tk.Canvas):
         self._hovered = False
         self._applied_root_pos = 0
         self._target_root_pos = 0
-        self._guide_base_rel = 0
-        self._guide_cross_rel = 0
-        self._guide_span = 0
+        self._grab_offset = 0
+        self._drag_frac_acc = 0.0
+        self._last_drag_ts = 0.0
         self._guide_frame: tk.Frame | None = None
         self._settle_job: str | None = None
 
@@ -866,6 +1240,31 @@ class SplitterBar(tk.Canvas):
         self.bind("<ButtonRelease-1>", self._end_drag)
         if on_reset is not None:
             self.bind("<Double-Button-1>", lambda _e: on_reset())
+
+    def _widget_scaling(self) -> float:
+        """Возвращает коэффициент DPI-масштабирования CustomTkinter для перевода экранных пикселей."""
+        try:
+            s = float(ctk.ScalingTracker.get_widget_scaling(self))
+            if s > 0:
+                return s
+        except Exception:
+            pass
+        try:
+            top = self.winfo_toplevel()
+            rev = getattr(top, "_reverse_widget_scaling", None)
+            if callable(rev):
+                val = float(rev(1000.0))
+                if val > 0:
+                    return 1000.0 / val
+        except Exception:
+            pass
+        return 1.0
+
+    def _splitter_center_root(self) -> int:
+        """Возвращает фактическую координату центра разделителя на экране в физических пикселях."""
+        if self._vertical:
+            return int(self.winfo_rootx()) + max(1, int(self.winfo_width())) // 2
+        return int(self.winfo_rooty()) + max(1, int(self.winfo_height())) // 2
 
     def _grip_color(self) -> str:
         if self._dragging:
@@ -906,7 +1305,7 @@ class SplitterBar(tk.Canvas):
             self._redraw()
 
     def _ensure_guide(self) -> tk.Frame | None:
-        """Создаёт лёгкую неоново-голубую направляющую линию предпросмотра поверх окна (0.06 мс/шаг)."""
+        """Создаёт лёгкую неоново-голубую направляющую линию поверх окна (в физических пикселях)."""
         try:
             top = self.winfo_toplevel()
             if self._guide_frame is None or not self._guide_frame.winfo_exists():
@@ -922,38 +1321,25 @@ class SplitterBar(tk.Canvas):
         except tk.TclError:
             return None
 
-    def _position_guide(self, current_root_pos: int) -> None:
+    def _position_guide_at_splitter(self) -> None:
+        """Позиционирует направляющую строго по фактическому центру `SplitterBar` относительно `top`."""
         guide = self._ensure_guide()
         if guide is None:
             return
         try:
             top = self.winfo_toplevel()
-            top_w = max(200, top.winfo_width())
-            top_h = max(200, top.winfo_height())
-            offset = current_root_pos - self._applied_root_pos
+            rx = int(self.winfo_rootx()) - int(top.winfo_rootx())
+            ry = int(self.winfo_rooty()) - int(top.winfo_rooty())
+            w = max(1, int(self.winfo_width()))
+            h = max(1, int(self.winfo_height()))
             if self._vertical:
-                gx = max(24, min(top_w - 28, self._guide_base_rel + offset))
-                guide.place(x=gx, y=self._guide_cross_rel, width=3, height=self._guide_span)
+                gx = rx + max(0, w // 2 - 1)
+                guide.place(x=gx, y=ry, width=3, height=max(24, h))
             else:
-                gy = max(24, min(top_h - 28, self._guide_base_rel + offset))
-                guide.place(x=self._guide_cross_rel, y=gy, width=self._guide_span, height=3)
+                gy = ry + max(0, h // 2 - 1)
+                guide.place(x=rx, y=gy, width=max(24, w), height=3)
             guide.lift()
-        except tk.TclError:
-            pass
-
-    def _sync_guide_anchor(self) -> None:
-        try:
-            top = self.winfo_toplevel()
-            rx = self.winfo_rootx() - top.winfo_rootx()
-            ry = self.winfo_rooty() - top.winfo_rooty()
-            if self._vertical:
-                self._guide_base_rel = rx + max(0, self.winfo_width() // 2 - 1)
-                self._guide_cross_rel = ry
-                self._guide_span = max(24, self.winfo_height())
-            else:
-                self._guide_base_rel = ry + max(0, self.winfo_height() // 2 - 1)
-                self._guide_cross_rel = rx
-                self._guide_span = max(24, self.winfo_width())
+            guide.update_idletasks()
         except tk.TclError:
             pass
 
@@ -964,54 +1350,91 @@ class SplitterBar(tk.Canvas):
             except tk.TclError:
                 pass
 
+    def _apply_drag_delta(self, delta_px: int, *, sync_guide: bool = True) -> None:
+        """Применяет смещение в физических пикселях с учётом DPI, обновляет layout и синхронизирует центр."""
+        prev_center = self._splitter_center_root()
+        scaling = self._widget_scaling()
+        exact_logical = (delta_px / scaling) + self._drag_frac_acc
+        logical_delta = int(round(exact_logical))
+        self._drag_frac_acc = exact_logical - logical_delta
+
+        if logical_delta != 0:
+            self._on_drag(logical_delta)
+
+        try:
+            self.winfo_toplevel().update_idletasks()
+        except tk.TclError:
+            pass
+        flush_ctk_redraw_batch()
+
+        actual_center = self._splitter_center_root()
+        if logical_delta != 0:
+            if actual_center == prev_center:
+                # Упор в границу min/max — сбрасываем дробный остаток и якоримся к реальному разделителю
+                self._drag_frac_acc = 0.0
+            self._applied_root_pos = actual_center + self._grab_offset
+
+        if sync_guide and self._dragging:
+            self._position_guide_at_splitter()
+
     def _start_drag(self, e) -> None:
         _TOOLTIP_MGR.hide()
         self._dragging = True
+        set_ctk_resize_active(True)
         pos = int(e.x_root if self._vertical else e.y_root)
+        center = self._splitter_center_root()
+        self._grab_offset = pos - center
         self._applied_root_pos = pos
         self._target_root_pos = pos
-        self._sync_guide_anchor()
-        self._position_guide(pos)
+        self._drag_frac_acc = 0.0
+        self._last_drag_ts = time.perf_counter()
         if self._on_drag_start is not None:
             self._on_drag_start()
+        try:
+            self.winfo_toplevel().update_idletasks()
+        except tk.TclError:
+            pass
+        flush_ctk_redraw_batch()
+        self._position_guide_at_splitter()
         self._redraw()
 
     def _do_drag(self, e) -> None:
         """
-        Мгновенно (~0.06 мс, >10 000 FPS) двигает светящуюся направляющую без рывков картинки,
-        а перестроение тяжёлых панелей выполняет плавно при микропаузе руки (42 мс) или отпускании.
+        Leading/coalescing троттлинг (<= 16 мс) без сброса ожидающего тика:
+        направляющая всегда позиционируется строго по фактическому центру `SplitterBar`.
         """
         if not self._dragging:
             return
         pos = int(e.x_root if self._vertical else e.y_root)
         self._target_root_pos = pos
-        self._position_guide(pos)
 
-        if self._settle_job is not None:
+        now = time.perf_counter()
+        elapsed = now - self._last_drag_ts
+        if elapsed >= self._DRAG_INTERVAL_S:
+            if self._settle_job is not None:
+                try:
+                    self.after_cancel(self._settle_job)
+                except tk.TclError:
+                    pass
+                self._settle_job = None
+            self._settle_layout()
+        elif self._settle_job is None:
+            rem_ms = max(1, min(16, int(math.ceil((self._DRAG_INTERVAL_S - elapsed) * 1000.0))))
             try:
-                self.after_cancel(self._settle_job)
+                self._settle_job = self.after(rem_ms, self._settle_layout)
             except tk.TclError:
-                pass
-        try:
-            self._settle_job = self.after(42, self._settle_layout)
-        except tk.TclError:
-            self._settle_job = None
+                self._settle_job = None
 
     def _settle_layout(self) -> None:
         self._settle_job = None
         if not self._dragging:
             return
-        delta = self._target_root_pos - self._applied_root_pos
-        if delta != 0:
-            self._applied_root_pos = self._target_root_pos
-            self._on_drag(delta)
-            flush_ctk_redraw_batch()
-            try:
-                self.winfo_toplevel().update_idletasks()
-            except tk.TclError:
-                pass
-            self._sync_guide_anchor()
-            self._position_guide(self._target_root_pos)
+        self._last_drag_ts = time.perf_counter()
+        delta_px = self._target_root_pos - self._applied_root_pos
+        if delta_px != 0:
+            self._apply_drag_delta(delta_px, sync_guide=True)
+        else:
+            self._position_guide_at_splitter()
 
     def _end_drag(self, _e=None) -> None:
         if not self._dragging:
@@ -1023,14 +1446,15 @@ class SplitterBar(tk.Canvas):
                 pass
             self._settle_job = None
         self._hide_guide()
-        delta = self._target_root_pos - self._applied_root_pos
-        if delta != 0:
-            self._applied_root_pos = self._target_root_pos
-            self._on_drag(delta)
+        delta_px = self._target_root_pos - self._applied_root_pos
+        if delta_px != 0:
+            self._apply_drag_delta(delta_px, sync_guide=False)
         self._dragging = False
+        self._drag_frac_acc = 0.0
         self._redraw()
         if self._on_release is not None:
             self._on_release()
+        set_ctk_resize_active(False)
         flush_ctk_redraw_batch()
 
 

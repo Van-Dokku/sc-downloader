@@ -38,6 +38,7 @@ class GuidePage(ctk.CTkFrame):
         self._last_raw_w: int = 0
         self._body_labels: list[ctk.CTkLabel] = []
         self._wrap_after: str | None = None
+        self._dirty_lang: bool = False
         self._banners = icons.make_guide_illustrations(lang)
         self._build_shell()
         self._render_section()
@@ -176,9 +177,25 @@ class GuidePage(ctk.CTkFrame):
         self._sync_tab_buttons(compact=bool(self._compact_tabs))
         self._render_section()
 
-    def apply_language(self, lang: str) -> None:
+    def apply_language(self, lang: str, *, active: bool = True) -> None:
+        """Обновляет язык Гайда: если вкладка скрыта (`active=False`), откладывает перерисовку до открытия."""
+        if self.lang == lang and not self._dirty_lang:
+            return
         self.lang = lang
+        if not active:
+            self._dirty_lang = True
+            return
+        self._dirty_lang = False
         self._banners = icons.make_guide_illustrations(lang)
+        self._sync_tab_buttons(compact=bool(self._compact_tabs))
+        self._render_section()
+
+    def ensure_language_ready(self) -> None:
+        """Дорисовывает отложенную смену языка при переходе пользователя во вкладку «Гайд»."""
+        if not self._dirty_lang:
+            return
+        self._dirty_lang = False
+        self._banners = icons.make_guide_illustrations(self.lang)
         self._sync_tab_buttons(compact=bool(self._compact_tabs))
         self._render_section()
 
@@ -265,9 +282,9 @@ class GuidePage(ctk.CTkFrame):
                 )
                 self._make_card(
                     self.scroll,
-                    "2. Subscriber High Quality (SC Go+ / YouTube Premium)",
-                    "Enable “✦ HQ: ON” if you have an active SoundCloud Go+ or YouTube Music Premium subscription in your browser (Firefox is recommended on Windows). "
-                    "SC Downloader will prioritize official 256 kbps AAC high-bitrate streams.",
+                    "2. Subscriber High Quality (SC Go+ / YouTube Premium / Yandex Plus)",
+                    "Enable “✦ HQ: ON” if you have an active SoundCloud Go+, YouTube Music Premium, or Yandex Plus subscription in your browser (Firefox is recommended on Windows). "
+                    "SC Downloader will prioritize official 256–320 kbps high-bitrate streams.",
                     badge="✦ HQ: ON",
                     badge_fg="#20193a",
                     badge_border="#8b5cf6",
@@ -275,7 +292,16 @@ class GuidePage(ctk.CTkFrame):
                 )
                 self._make_card(
                     self.scroll,
-                    "3. BPM & Musical Keys: Camelot (8A) ⇄ Classical (Am / C)",
+                    "3. Multi-Platform Anti-Geoblock Cascade (DRM / Regional Locks)",
+                    "If a track is DRM-locked or geo-restricted on SoundCloud and unavailable on YouTube in your country, SC Downloader automatically enriches official ISRC via Deezer and searches open sources with strict ≤ 4s duration verification: Audius (320 kbps) → SoundCloud → Bandcamp → Hearthis.at → Dailymotion → Rutube. Right-click any track → “🌐 Open source” to view where it came from.",
+                    badge="🌐 Anti-Geoblock Cascade",
+                    badge_fg="#10253b",
+                    badge_border="#38bdf8",
+                    badge_text="#bae6fd",
+                )
+                self._make_card(
+                    self.scroll,
+                    "4. BPM & Musical Keys: Camelot (8A) ⇄ Classical (Am / C)",
                     "With “🎵 BPM/Key: ON”, every downloaded file is analyzed for tempo and harmonic key. "
                     "Click “🎹 Key” in the top bar anytime to switch all tables, Cover Art card, and Mini-Player between DJ Camelot notation (8A, 12B) and standard musical keys (Am, E, C).",
                     badge="🎹 Key: 8A ⇄ Am",
@@ -285,7 +311,7 @@ class GuidePage(ctk.CTkFrame):
                 )
                 self._make_card(
                     self.scroll,
-                    "4. Hideable Mini-Player & Instant File Unlock (⏏)",
+                    "5. Hideable Mini-Player & Instant File Unlock (⏏)",
                     "Play tracks from both Library and History! Click “⏏” to release any file lock manually (also unlocked automatically on overwrite/rename/delete), or click “🎧 Player” / “▾” to hide the Mini-Player bar whenever you want extra vertical space.",
                     badge="⏏ Release  ·  🎧 Hide",
                     badge_fg="#112838",
@@ -305,9 +331,9 @@ class GuidePage(ctk.CTkFrame):
                 )
                 self._make_card(
                     self.scroll,
-                    "2. Повышенное качество для подписчиков (SC Go+ / YouTube Premium)",
-                    "Включите переключатель «✦ HQ: ВКЛ», если в вашем браузере оформлена подписка SoundCloud Go+ или YouTube Premium (на Windows рекомендуется «YT: Firefox»). "
-                    "Приложение автоматически запросит потоки повышенного битрейта (AAC 256 kbps).",
+                    "2. Повышенное качество для подписчиков (SC Go+ / YouTube Premium / Яндекс Плюс)",
+                    "Включите переключатель «✦ HQ: ВКЛ», если в вашем браузере оформлена подписка SoundCloud Go+, YouTube Premium или Яндекс Плюс (на Windows рекомендуется «YT: Firefox»). "
+                    "Приложение автоматически запросит потоки повышенного битрейта (256–320 kbps).",
                     badge="✦ HQ: ВКЛ",
                     badge_fg="#20193a",
                     badge_border="#8b5cf6",
@@ -315,7 +341,16 @@ class GuidePage(ctk.CTkFrame):
                 )
                 self._make_card(
                     self.scroll,
-                    "3. Переключение тональностей: Камелот (8A) ⇄ Привычные ноты (Am / C)",
+                    "3. Каскад обхода региональных ограничений (Deezer ISRC + 6 открытых площадок)",
+                    "Если трек на SoundCloud закрыт DRM или геоблоком, а на YouTube недоступен в вашей стране, программа автоматически определяет официальный ISRC через Deezer и ищет студийную копию (с проверкой длительности ≤ 4 сек): Audius (320 kbps) → SoundCloud → Bandcamp → Hearthis.at → Dailymotion → Rutube. Пункт ПКМ «🌐 Открыть источник» покажет площадку, откуда скачан трек.",
+                    badge="🌐 Анти-геоблок каскад",
+                    badge_fg="#10253b",
+                    badge_border="#38bdf8",
+                    badge_text="#bae6fd",
+                )
+                self._make_card(
+                    self.scroll,
+                    "4. Переключение тональностей: Камелот (8A) ⇄ Привычные ноты (Am / C)",
                     "При активном «🎵 BPM/Key: ВКЛ» программа определяет темп и тональность трека. "
                     "Кнопка «🎹 Тон: Камелот / Am·C» мгновенно переключает отображение тональностей в таблице треков, карточке обложки и мини-плеере между колесом Камелота (8A, 10B) и классическими аккордами (Am, D, F#m).",
                     badge="🎹 Тон: 8A ⇄ Am",
@@ -325,7 +360,7 @@ class GuidePage(ctk.CTkFrame):
                 )
                 self._make_card(
                     self.scroll,
-                    "4. Скрываемый мини-плеер, прослушивание из «Истории» и кнопка «⏏»",
+                    "5. Скрываемый мини-плеер, прослушивание из «Истории» и кнопка «⏏»",
                     "Включайте треки двойным кликом как в «Библиотеке», так и прямо во вкладке «История»! "
                     "Кнопка «⏏» освобождает занятый файл (и это происходит автоматически при перезаписи/переименовании), а кнопка «🎧 Плеер» сверху или «▾» справа на плеере позволяет полностью скрывать мини-плеер.",
                     badge="⏏ Освободить  ·  🎧 Скрыть",

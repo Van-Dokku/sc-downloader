@@ -41,8 +41,15 @@ from .fx import (
     SplitterBar,
     bind_tooltip,
     enable_smooth_window_resize,
+    flush_ctk_redraw_batch,
+    freeze_window_redraw,
+    install_ctk_smooth_resize_scheduler,
+    install_win32_resize_coalescer,
+    is_ctk_resize_active,
     lerp_color,
     play_close_sparkles,
+    set_ctk_resize_active,
+    uninstall_win32_resize_coalescer,
 )
 from .guide import GuidePage
 from .i18n import (
@@ -112,7 +119,7 @@ _DEFAULT_LAYOUT = {
     "player_h": 58,
     "hero_extra": 0,
     "lib_box_h": 172,
-    "sel_box_h": 236,
+    "sel_box_h": 276,
 }
 
 
@@ -257,6 +264,7 @@ def make_tree(parent, *, xscroll: bool = False, **kw) -> ttk.Treeview:
     vsb.grid(row=0, column=1, sticky="ns", padx=(2, 0))
 
     hsb = None
+    _sync_hsb_fn = lambda force=False: None
     if xscroll:
         hsb = ctk.CTkScrollbar(
             holder,
@@ -267,23 +275,45 @@ def make_tree(parent, *, xscroll: bool = False, **kw) -> ttk.Treeview:
             button_color="#2a3347",
             button_hover_color="#38bdf8",
         )
+        x_state: dict = {"need": False, "job": None}
 
-        def _on_xscroll(first: str, last: str) -> None:
-            hsb.set(first, last)
+        def _sync_hsb_visibility(force: bool = False) -> None:
+            x_state["job"] = None
             try:
-                need = (float(first) > 0.002) or (float(last) < 0.998)
+                if not holder.winfo_exists():
+                    return
+                if not force and is_ctk_resize_active():
+                    if x_state["job"] is None:
+                        x_state["job"] = holder.after(32, _sync_hsb_visibility)
+                    return
+                need = bool(x_state["need"])
                 mapped = bool(hsb.winfo_manager())
                 if need and not mapped:
                     hsb.grid(row=1, column=0, sticky="ew", pady=(3, 0))
                 elif not need and mapped:
                     hsb.grid_remove()
+            except tk.TclError:
+                pass
+
+        def _on_xscroll(first: str, last: str) -> None:
+            hsb.set(first, last)
+            try:
+                x_state["need"] = (float(first) > 0.002) or (float(last) < 0.998)
+                if is_ctk_resize_active():
+                    # Коалесцируем переключение grid для горизонтального скроллбара во время активного ресайза
+                    if x_state["job"] is None:
+                        x_state["job"] = holder.after(32, _sync_hsb_visibility)
+                    return
+                _sync_hsb_visibility(force=True)
             except (ValueError, tk.TclError):
                 pass
 
+        _sync_hsb_fn = _sync_hsb_visibility
         tree.configure(xscrollcommand=_on_xscroll)
 
     tree.holder = holder
     tree.hsb = hsb
+    tree._sync_hsb_visibility = _sync_hsb_fn
     return tree
 
 
@@ -469,6 +499,325 @@ class FolderPicker(ctk.CTkToplevel):
         if sel:
             self.result = Path(sel[0])
             self.destroy()
+
+
+class BpmKeyDialog(ctk.CTkToplevel):
+    """
+    Диалог анализа и ручного переопределения BPM и тональности (Camelot / классические ноты).
+    Поддерживает одиночный трек (с кнопками ÷2 / -1 / +1 / ×2 и авто-пересчётом DSP)
+    и пакетный режим для нескольких выбранных треков.
+    """
+
+    def __init__(
+        self,
+        master,
+        tracks: list[Path],
+        initial_bpm: str = "",
+        initial_key: str = "",
+        lang: str = "ru",
+    ):
+        super().__init__(master, fg_color=WIN_BG)
+        self.tracks = list(tracks)
+        self.lang = lang
+        self.result: dict | None = None
+        self._analyzing = False
+        self._is_batch = len(self.tracks) > 1
+
+        self.title(tr("bpm_dlg_title", lang))
+        dlg_w = 468
+        dlg_h = 376 if self._is_batch else 348
+        self.resizable(False, False)
+        self.transient(master)
+
+        # Центрирование окна диалога относительно главного окна
+        try:
+            mx = master.winfo_rootx() + (master.winfo_width() - dlg_w) // 2
+            my = master.winfo_rooty() + (master.winfo_height() - dlg_h) // 2
+            self.geometry(f"{dlg_w}x{dlg_h}+{max(24, mx)}+{max(24, my)}")
+        except tk.TclError:
+            self.geometry(f"{dlg_w}x{dlg_h}")
+
+        ctk.CTkLabel(
+            self,
+            text=tr("bpm_dlg_title", lang),
+            text_color=FG,
+            font=ctk.CTkFont(size=15, weight="bold"),
+            anchor="w",
+        ).pack(fill="x", padx=18, pady=(14, 2))
+
+        if self._is_batch:
+            sub_txt = tr("bpm_dlg_batch_sub", lang, count=len(self.tracks))
+        else:
+            raw_stem = self.tracks[0].stem if self.tracks else ""
+            sub_txt = raw_stem if len(raw_stem) <= 58 else raw_stem[:57] + "…"
+        ctk.CTkLabel(
+            self,
+            text=sub_txt,
+            text_color="#94a3b8",
+            font=ctk.CTkFont(size=12),
+            anchor="w",
+        ).pack(fill="x", padx=18, pady=(0, 10))
+
+        # Кнопка автоматического пересчёта новым DSP-движком
+        auto_lbl = (
+            tr("bpm_dlg_auto_batch_btn", lang, count=len(self.tracks))
+            if self._is_batch
+            else tr("bpm_dlg_auto_btn", lang)
+        )
+        self.auto_btn = AnimatedButton(
+            self,
+            text=auto_lbl,
+            height=36,
+            corner_radius=10,
+            fg_color=SKY_BTN_FG,
+            hover_color=SKY_BTN_HOVER,
+            border_width=1,
+            border_color=SKY_BTN_BORDER,
+            hover_border_color=SKY_BTN_HOVER_BORDER,
+            text_color=SKY_BTN_TEXT,
+            font=ctk.CTkFont(size=12, weight="bold"),
+            command=self._on_auto_click,
+        )
+        self.auto_btn.pack(fill="x", padx=18, pady=(0, 10))
+
+        card = ctk.CTkFrame(
+            self,
+            fg_color=CARD_BG,
+            border_width=1,
+            border_color=CARD_BORDER,
+            corner_radius=12,
+        )
+        card.pack(fill="both", expand=True, padx=18, pady=(0, 12))
+
+        # Строка темпа (BPM) + быстрые DJ-кнопки ÷2, -1, +1, ×2
+        ctk.CTkLabel(
+            card,
+            text=tr("bpm_dlg_lbl_bpm", lang),
+            text_color=MUTED,
+            font=ctk.CTkFont(size=11, weight="bold"),
+            anchor="w",
+        ).pack(fill="x", padx=14, pady=(12, 4))
+
+        bpm_row = ctk.CTkFrame(card, fg_color="transparent")
+        bpm_row.pack(fill="x", padx=14, pady=(0, 10))
+
+        self.bpm_entry = ctk.CTkEntry(
+            bpm_row,
+            width=102,
+            height=34,
+            corner_radius=8,
+            fg_color=INPUT_BG,
+            border_width=1,
+            border_color=INPUT_BORDER,
+            text_color=FG,
+            placeholder_text="128",
+            font=ctk.CTkFont(size=13, weight="bold"),
+        )
+        self.bpm_entry.pack(side="left", padx=(0, 8))
+        if not self._is_batch and initial_bpm and initial_bpm != "—":
+            self.bpm_entry.insert(0, str(initial_bpm).strip())
+
+        self.btn_half = self._make_bpm_step_btn(bpm_row, "÷2", lambda: self._adjust_bpm(mult=0.5))
+        self.btn_minus = self._make_bpm_step_btn(bpm_row, "−1", lambda: self._adjust_bpm(delta=-1.0))
+        self.btn_plus = self._make_bpm_step_btn(bpm_row, "+1", lambda: self._adjust_bpm(delta=1.0))
+        self.btn_double = self._make_bpm_step_btn(bpm_row, "×2", lambda: self._adjust_bpm(mult=2.0))
+
+        # Строка тональности (все 24 значения Camelot · Note + ручной ввод)
+        ctk.CTkLabel(
+            card,
+            text=tr("bpm_dlg_lbl_key", lang),
+            text_color=MUTED,
+            font=ctk.CTkFont(size=11, weight="bold"),
+            anchor="w",
+        ).pack(fill="x", padx=14, pady=(0, 4))
+
+        key_values = ["—"] + [f"{c} · {m}" for c, m in audio_analysis.all_camelot_keys()]
+        self.key_combo = ctk.CTkComboBox(
+            card,
+            values=key_values,
+            width=240,
+            height=34,
+            corner_radius=8,
+            fg_color=INPUT_BG,
+            border_width=1,
+            border_color=INPUT_BORDER,
+            button_color=BTN_BORDER,
+            button_hover_color=BTN_HOVER,
+            dropdown_fg_color=CARD_BG,
+            dropdown_hover_color=ROW_SEL,
+            dropdown_text_color=FG,
+            text_color=FG,
+            font=ctk.CTkFont(size=12, weight="bold"),
+            dropdown_font=ctk.CTkFont(size=11),
+        )
+        self.key_combo.pack(anchor="w", padx=14, pady=(0, 8))
+
+        if self._is_batch:
+            self.key_combo.set("")
+        else:
+            init_k = (initial_key or "").strip()
+            cam = audio_analysis.normalize_to_camelot(init_k) if init_k and init_k != "—" else ""
+            if cam:
+                mus = audio_analysis.format_key(cam, "musical")
+                self.key_combo.set(f"{cam} · {mus}")
+            elif init_k and init_k != "—":
+                self.key_combo.set(init_k)
+            else:
+                self.key_combo.set("—")
+
+        hint_text = tr("bpm_dlg_batch_hint", lang) if self._is_batch else ""
+        self.exact_lbl = ctk.CTkLabel(
+            card,
+            text=hint_text,
+            text_color="#7dd3fc" if not self._is_batch else "#94a3b8",
+            font=ctk.CTkFont(size=11),
+            anchor="w",
+            justify="left",
+            wraplength=dlg_w - 64,
+        )
+        self.exact_lbl.pack(fill="x", padx=14, pady=(0, 10))
+
+        # Кнопки Сохранить / Отмена
+        btn_row = ctk.CTkFrame(self, fg_color="transparent")
+        btn_row.pack(fill="x", padx=18, pady=(0, 14))
+
+        ctk.CTkButton(
+            btn_row,
+            text=tr("picker_cancel", lang),
+            width=116,
+            height=34,
+            corner_radius=8,
+            fg_color=BTN_BG,
+            hover_color=BTN_HOVER,
+            border_width=1,
+            border_color=BTN_BORDER,
+            text_color=FG,
+            font=ctk.CTkFont(size=12),
+            command=self.destroy,
+        ).pack(side="right", padx=(8, 0))
+
+        ctk.CTkButton(
+            btn_row,
+            text=tr("bpm_dlg_save", lang),
+            width=164,
+            height=34,
+            corner_radius=8,
+            fg_color=ACCENT,
+            hover_color=ACCENT_HOVER,
+            text_color="#ffffff",
+            font=ctk.CTkFont(size=12, weight="bold"),
+            command=self._save,
+        ).pack(side="right")
+
+        self.bind("<Escape>", lambda _e: self.destroy())
+        self.bind("<Return>", lambda _e: self._save())
+        self.after(120, self._grab)
+        self.after(220, lambda: set_window_icon(self))
+
+    def _make_bpm_step_btn(self, parent, text: str, cmd) -> ctk.CTkButton:
+        btn = ctk.CTkButton(
+            parent,
+            text=text,
+            width=46,
+            height=34,
+            corner_radius=8,
+            fg_color=BTN_BG,
+            hover_color=BTN_HOVER,
+            border_width=1,
+            border_color=BTN_BORDER,
+            text_color="#e2e8f0",
+            font=ctk.CTkFont(size=12, weight="bold"),
+            command=cmd,
+        )
+        btn.pack(side="left", padx=(0, 5))
+        return btn
+
+    def _grab(self) -> None:
+        try:
+            self.grab_set()
+            self.focus_force()
+            if not self._is_batch:
+                self.bpm_entry.focus_set()
+        except tk.TclError:
+            pass
+
+    def _adjust_bpm(self, *, mult: float = 1.0, delta: float = 0.0) -> None:
+        raw = self.bpm_entry.get().strip().replace(",", ".")
+        if not raw:
+            if delta == 0.0:
+                return
+            cur = 128.0
+        else:
+            try:
+                cur = float(raw)
+            except ValueError:
+                return
+        nxt = max(30.0, min(300.0, cur * mult + delta))
+        txt = str(int(round(nxt))) if abs(nxt - round(nxt)) < 0.05 else f"{nxt:.1f}".rstrip("0").rstrip(".")
+        self.bpm_entry.delete(0, "end")
+        self.bpm_entry.insert(0, txt)
+
+    def _on_auto_click(self) -> None:
+        if self._is_batch:
+            self.result = {"mode": "auto_batch"}
+            self.destroy()
+            return
+        if self._analyzing or not self.tracks:
+            return
+        self._analyzing = True
+        self.auto_btn.configure(state="disabled", text=tr("bpm_dlg_analyzing", self.lang))
+        target = self.tracks[0]
+
+        def _worker():
+            try:
+                res = audio_analysis.analyze_bpm_and_key(target)
+            except Exception as exc:
+                res = {"error": str(exc)}
+            try:
+                self.after(0, lambda r=res: self._on_auto_done(r))
+            except tk.TclError:
+                pass
+
+        threading.Thread(target=_worker, name="bpm-reanalyze", daemon=True).start()
+
+    def _on_auto_done(self, res: dict) -> None:
+        self._analyzing = False
+        try:
+            if not self.winfo_exists():
+                return
+            self.auto_btn.configure(state="normal", text=tr("bpm_dlg_auto_btn", self.lang))
+            if res.get("error"):
+                self.exact_lbl.configure(text=res["error"], text_color="#f87171")
+                return
+            bpm_i = int(res.get("bpm") or 0)
+            bpm_ex = float(res.get("bpm_exact") or bpm_i)
+            cam = str(res.get("camelot") or "")
+            mus = str(res.get("musical_key") or "")
+            if bpm_i > 0:
+                self.bpm_entry.delete(0, "end")
+                self.bpm_entry.insert(0, str(bpm_i))
+            if cam:
+                self.key_combo.set(f"{cam} · {mus}" if mus else cam)
+            self.exact_lbl.configure(
+                text=tr("bpm_dlg_exact_hint", self.lang, bpm=bpm_ex, cam=cam or "—", mus=mus or "—"),
+                text_color="#7dd3fc",
+            )
+        except tk.TclError:
+            pass
+
+    def _save(self) -> None:
+        raw_bpm = self.bpm_entry.get().strip()
+        raw_key = self.key_combo.get().strip()
+        if raw_bpm and raw_bpm not in ("—", "-"):
+            try:
+                bf = float(raw_bpm.replace(",", "."))
+                if not (30.0 <= bf <= 300.0):
+                    raise ValueError
+            except ValueError:
+                self.exact_lbl.configure(text=tr("bpm_invalid_value", self.lang), text_color="#f87171")
+                return
+        self.result = {"mode": "manual", "bpm": raw_bpm, "key": raw_key}
+        self.destroy()
 
 
 _URL_EXTRACT_RE = re.compile(r"https?://[^\s<>\"']+", re.I)
@@ -752,8 +1101,24 @@ class App(ctk.CTk):
 
     TRACKS_MIN_TOTAL_W = 716
     TRACKS_FIXED_COLS_W = 486  # #0 (38) + bpm (54) + key (68) + dur (58) + bitrate (84) + size (56) + date (128)
+    MIN_FOLDERS_W = 170
+    MAX_FOLDERS_W = 540
+    MIN_ACTIONS_W = 148
+    MAX_ACTIONS_W = 310
+    MIN_TRACKS_PANEL_W = 220
+    MIN_COVER_H = 168
+    MAX_COVER_H = 560
+    MIN_LIB_BOX_H = 148
+    MAX_LIB_BOX_H = 310
+    MIN_SEL_BOX_H = 98
+    MAX_SEL_BOX_H = 430
+    ACTIONS_SPLITTERS_H = 18
+    LIB_SPLITTERS_W = 20
+    NOTES_SPLITTER_W = 12
 
     def __init__(self):
+        # Устанавливаем пакетный планировщик CustomTkinter до создания каких-либо виджетов
+        install_ctk_smooth_resize_scheduler(None)
         super().__init__(fg_color=WIN_BG)
         ctk.set_appearance_mode("dark")
         ctk.set_default_color_theme("blue")
@@ -778,6 +1143,7 @@ class App(ctk.CTk):
         self.notes_open = config.get_notes_panel_open()
         self.player_visible = config.get_player_visible()
         self._layout = {**_DEFAULT_LAYOUT, **config.get_layout_sizes()}
+        self._applied_layout = dict(self._layout)
 
         self._logo_ctk = None
         self._chk_imgs = icons.get_checkbox_images(self)
@@ -786,6 +1152,11 @@ class App(ctk.CTk):
         self._cover_track_path: Path | None = None
         self._last_cover_px: int = 0
         self._tracks_narrow_mode: bool | None = None
+        self._tracks_cfg_job: str | None = None
+        self._pending_tracks_avail: int = 0
+        self._t_head_mode: int | None = None
+        self._t_head_job: str | None = None
+        self._t_head_state: tuple | None = None
 
         self.jobs: queue.Queue = queue.Queue()
         self.events: queue.Queue = queue.Queue()
@@ -805,6 +1176,9 @@ class App(ctk.CTk):
         self._is_resizing = False
         self._is_dragging_splitter = False
         self._resize_done_after: str | None = None
+        self._notes_clip_applied = bool(self.notes_open)
+        self._player_clip_applied = bool(self.player_visible)
+        self._known_overhead_h: int | None = None
 
         self._update_info: dict = {}
         self._checking_update = False
@@ -817,6 +1191,8 @@ class App(ctk.CTk):
         self.track_sort_desc = True
         self._tracks_items: list[dict] = []
         self._hover_track_iid: str | None = None
+        self._track_anchor_iid: str | None = None
+        self._hist_anchor_iid: str | None = None
         self._last_downloaded_path: Path | None = None
         self._highlight_after: str | None = None
         self._track_search_query = ""
@@ -833,6 +1209,8 @@ class App(ctk.CTk):
         self._poll_after: str | None = None
         self._ctx_menu: ModernContextMenu | None = None
         self._ctx_kind: str = "track"
+        self._dirty_lang_tabs: set[str] = set()
+        self._lang_warm_after: str | None = None
 
         setup_tree_style()
 
@@ -866,25 +1244,64 @@ class App(ctk.CTk):
         self.protocol("WM_DELETE_WINDOW", self._on_close)
         threading.Thread(target=self._worker, daemon=True).start()
         self._poll_after = self.after(100, self._poll)
+        self.after_idle(self._post_init_layout)
         self.after(90, self._apply_win32_clip_styles)
         self.after(320, self._start_folder_pulse)
         self.after(700, lambda: self.check_updates_async(manual=False))
 
+    def _post_init_layout(self) -> None:
+        if self._closing:
+            return
+        try:
+            self.update_idletasks()
+        except tk.TclError:
+            pass
+        self._clamp_layout_to_window()
+        self._sync_t_head_layout()
+        self._sync_sel_actions_scroll()
+
     def _apply_win32_clip_styles(self) -> None:
-        """Включает аппаратное отсечение дочерних областей GDI для плавного масштабирования без мерцания."""
-        for w in (self, self.main_split, self.workspace, self.lib_page, self.tracks, self.hist):
-            enable_smooth_window_resize(w)
+        """
+        Включает `WS_CLIPCHILDREN` только на основных крупных контейнерах окна
+        (без лишних клиппированных HWND и без `WS_CLIPSIBLINGS`) и подключает
+        Win32-коалесцер перерисовки для плавного ресайза окна.
+        """
+        for w in (
+            self,
+            getattr(self, "main_split", None),
+            getattr(self, "workspace", None),
+            getattr(self, "notes_panel", None),
+            getattr(self, "tracks_card", None),
+        ):
+            if w is not None:
+                enable_smooth_window_resize(w)
+        install_win32_resize_coalescer(self)
 
     def _on_splitter_drag_start(self) -> None:
         self._is_dragging_splitter = True
+        set_ctk_resize_active(True)
 
     def _on_splitter_drag_end(self, key: str) -> None:
         self._is_dragging_splitter = False
         config.set_layout_size(key, int(self._layout[key]))
         if key == "notes_w":
-            self.notes_panel.set_panel_width(int(self._layout["notes_w"]), finalize=True)
+            self.notes_panel.set_panel_width(int(self._applied_layout.get("notes_w", self._layout["notes_w"])), finalize=True)
         elif key in ("folders_w", "cover_h"):
             self._refresh_cover_image_size(fast=False)
+        elif key == "actions_w":
+            cur_w = int(self._applied_layout.get("actions_w", self._layout["actions_w"]))
+            self.act_sel_badge.configure(wraplength=max(110, cur_w - 20))
+            self._sync_sel_actions_scroll()
+        elif key in ("lib_box_h", "sel_box_h"):
+            self._sync_sel_actions_scroll()
+        self._sync_t_head_layout()
+        self._apply_tracks_tree_columns(force=True)
+        try:
+            self.tracks._sync_hsb_visibility(force=True)
+        except Exception:
+            pass
+        set_ctk_resize_active(False)
+        flush_ctk_redraw_batch()
 
     def _unlock_file_for_downloader(self, target_path: Path) -> None:
         """Потокобезопасно освобождает аудиофайл в плеере, если загрузчик собирается перезаписать его."""
@@ -908,6 +1325,7 @@ class App(ctk.CTk):
     def _build_header(self):
         """Верхняя панель: логотип, версия, кнопка «Обновить» с небесными искорками, мост Firefox и RU/EN."""
         hdr = ctk.CTkFrame(self, fg_color="transparent")
+        self._hdr_frame = hdr
         hdr.pack(fill="x", padx=18, pady=(12, 8))
 
         left = ctk.CTkFrame(hdr, fg_color="transparent")
@@ -1101,8 +1519,13 @@ class App(ctk.CTk):
         self.download_wav_btn.pack(side="left")
         bind_tooltip(self.download_wav_btn, lambda: tr("tip_download_wav", self.lang))
 
-        meta_row = ctk.CTkFrame(self.hero_card, fg_color="transparent")
+        meta_row = ctk.CTkFrame(self.hero_card, fg_color="transparent", height=28)
         meta_row.pack(fill="x", padx=16, pady=(0, 4))
+        meta_row.pack_propagate(False)
+
+        controls_right = ctk.CTkFrame(meta_row, fg_color="transparent")
+        controls_right.pack(side="right", padx=(8, 0))
+
         self.save_label = ctk.CTkLabel(
             meta_row,
             text="",
@@ -1111,9 +1534,6 @@ class App(ctk.CTk):
             font=ctk.CTkFont(size=12),
         )
         self.save_label.pack(side="left", fill="x", expand=True)
-
-        controls_right = ctk.CTkFrame(meta_row, fg_color="transparent")
-        controls_right.pack(side="right", padx=(8, 0))
 
         self.bpm_btn = ctk.CTkButton(
             controls_right,
@@ -1251,10 +1671,12 @@ class App(ctk.CTk):
     def _drag_hero_splitter(self, delta_y: int) -> None:
         self._layout["hero_extra"] = max(0, min(64, int(self._layout["hero_extra"]) + delta_y))
         self._apply_hero_height()
+        self._known_overhead_h = None
 
     def _build_nav_and_workspace(self):
         """Панель вкладок (включая «Гайд» и тихие «Логи») + сплиттеры, мини-плеер и DJ-заметки."""
         nav = ctk.CTkFrame(self, fg_color="transparent")
+        self._nav_frame = nav
         nav.pack(fill="x", padx=18, pady=(0, 8))
 
         self.nav_seg = ctk.CTkSegmentedButton(
@@ -1330,7 +1752,7 @@ class App(ctk.CTk):
         self.player_toggle_btn.pack(side="right", padx=(6, 0))
         bind_tooltip(self.player_toggle_btn, lambda: tr("tip_toggle_player", self.lang))
 
-        self.open_folder_btn = ctk.CTkButton(
+        self.open_folder_btn = AnimatedButton(
             right_nav,
             text=tr("btn_open_dl_folder", self.lang),
             width=144,
@@ -1340,6 +1762,7 @@ class App(ctk.CTk):
             hover_color=FOLDER_BTN_HOVER,
             border_width=2,
             border_color=FOLDER_BTN_BORDER,
+            hover_border_color=FOLDER_BTN_BORDER_HI,
             text_color=FOLDER_BTN_TEXT,
             font=ctk.CTkFont(size=12, weight="bold"),
             command=self.open_download_location,
@@ -1445,10 +1868,27 @@ class App(ctk.CTk):
     def _drag_player_splitter(self, delta_y: int) -> None:
         new_h = self.player_bar.set_bar_height(int(self._layout["player_h"]) - delta_y)
         self._layout["player_h"] = new_h
+        self._applied_layout["player_h"] = new_h
+        self._known_overhead_h = None
+        self._clamp_layout_to_window()
 
     def _drag_notes_splitter(self, delta_x: int) -> None:
-        new_w = self.notes_panel.set_panel_width(int(self._layout["notes_w"]) - delta_x, finalize=False)
+        main_w = self._main_split_logical_w()
+        dyn_max = max(
+            DJNotesPanel.MIN_WIDTH,
+            min(
+                DJNotesPanel.MAX_WIDTH,
+                main_w
+                - self.NOTES_SPLITTER_W
+                - (self.MIN_FOLDERS_W + self.MIN_ACTIONS_W + self.MIN_TRACKS_PANEL_W + self.LIB_SPLITTERS_W),
+            ),
+        )
+        base_w = int(self._applied_layout.get("notes_w", self._layout["notes_w"]))
+        target_w = max(DJNotesPanel.MIN_WIDTH, min(dyn_max, base_w - delta_x))
+        new_w = self.notes_panel.set_panel_width(target_w, finalize=False)
         self._layout["notes_w"] = new_w
+        self._applied_layout["notes_w"] = new_w
+        self._clamp_layout_to_window()
 
     def _reset_splitter(self, key: str) -> None:
         val = _DEFAULT_LAYOUT[key]
@@ -1458,21 +1898,32 @@ class App(ctk.CTk):
             self._apply_hero_height()
         elif key == "player_h":
             self.player_bar.set_bar_height(val)
+            self._applied_layout["player_h"] = val
         elif key == "notes_w":
             self.notes_panel.set_panel_width(val, finalize=True)
+            self._applied_layout["notes_w"] = val
         elif key == "folders_w":
             self.left_col.configure(width=val)
+            self._applied_layout["folders_w"] = val
+            self.cover_track_lbl.configure(wraplength=max(136, val - 22))
             self._refresh_cover_image_size(fast=False)
         elif key == "actions_w":
             self.actions_col.configure(width=val)
+            self._applied_layout["actions_w"] = val
             self.act_sel_badge.configure(wraplength=max(110, val - 28))
         elif key == "cover_h":
             self.cover_card.configure(height=val)
+            self._applied_layout["cover_h"] = val
             self._refresh_cover_image_size(fast=False)
         elif key == "lib_box_h":
             self.lib_box.configure(height=val)
+            self._applied_layout["lib_box_h"] = val
         elif key == "sel_box_h":
             self.sel_actions_box.configure(height=val)
+            self._applied_layout["sel_box_h"] = val
+        self._clamp_layout_to_window()
+        self._sync_t_head_layout()
+        self._apply_tracks_tree_columns(force=True)
 
     def _nav_values(self) -> list[str]:
         return [
@@ -1500,53 +1951,64 @@ class App(ctk.CTk):
         )
 
     def _on_tab_change(self, value: str):
-        for p in (
-            self.lib_page,
-            self.hist_page,
-            self.blacklist_page,
-            self.guide_page,
-            self.about_page,
-            self.logs_page,
-        ):
-            p.pack_forget()
-        self.hist_bar.pack_forget()
-        self.subtle_logs_btn.set_palette(WIN_BG, "#1b2030", WIN_BG, WIN_BG, "#56637a")
+        with freeze_window_redraw(self):
+            for p in (
+                self.lib_page,
+                self.hist_page,
+                self.blacklist_page,
+                self.guide_page,
+                self.about_page,
+                self.logs_page,
+            ):
+                p.pack_forget()
+            self.hist_bar.pack_forget()
+            self.subtle_logs_btn.set_palette(WIN_BG, "#1b2030", WIN_BG, WIN_BG, "#56637a")
 
-        if value == tr("tab_library", self.lang):
-            self._active_tab = "lib"
-            self.lib_page.pack(fill="both", expand=True)
-        elif value == tr("tab_history", self.lang):
-            self._active_tab = "hist"
-            self.hist_bar.pack(side="left")
-            self.hist_page.pack(fill="both", expand=True)
-        elif value == tr("tab_blacklist", self.lang):
-            self._active_tab = "blacklist"
-            self.blacklist_page.pack(fill="both", expand=True)
-            self._refresh_blacklist_list()
-        elif value == tr("tab_guide", self.lang):
-            self._active_tab = "guide"
-            self.guide_page.pack(fill="both", expand=True)
-        else:
-            self._active_tab = "about"
-            self.about_page.pack(fill="both", expand=True)
+            if value == tr("tab_library", self.lang):
+                self._active_tab = "lib"
+                self._flush_dirty_tab("lib")
+                self.lib_page.pack(fill="both", expand=True)
+            elif value == tr("tab_history", self.lang):
+                self._active_tab = "hist"
+                self._flush_dirty_tab("hist")
+                self.hist_bar.pack(side="left")
+                self.hist_page.pack(fill="both", expand=True)
+            elif value == tr("tab_blacklist", self.lang):
+                self._active_tab = "blacklist"
+                self._flush_dirty_tab("blacklist")
+                self.blacklist_page.pack(fill="both", expand=True)
+                self._refresh_blacklist_list()
+            elif value == tr("tab_guide", self.lang):
+                self._active_tab = "guide"
+                self._flush_dirty_tab("guide")
+                self.guide_page.ensure_language_ready()
+                self.guide_page.pack(fill="both", expand=True)
+            else:
+                self._active_tab = "about"
+                self._flush_dirty_tab("about")
+                self.about_page.pack(fill="both", expand=True)
 
     def open_logs_section(self) -> None:
         """Открывает ненавязчивый диагностический раздел журнала логов."""
-        if self._active_tab != "logs":
-            self._prev_tab_before_logs = self._active_tab
-        for p in (
-            self.lib_page,
-            self.hist_page,
-            self.blacklist_page,
-            self.guide_page,
-            self.about_page,
-        ):
-            p.pack_forget()
-        self.hist_bar.pack_forget()
-        self._active_tab = "logs"
-        self.subtle_logs_btn.set_palette("#1c2233", "#252e45", "#334155", "#475569", "#cbd5e1")
-        self.logs_page.refresh_if_needed(force=True)
-        self.logs_page.pack(fill="both", expand=True)
+        with freeze_window_redraw(self):
+            if self._active_tab != "logs":
+                self._prev_tab_before_logs = self._active_tab
+            for p in (
+                self.lib_page,
+                self.hist_page,
+                self.blacklist_page,
+                self.guide_page,
+                self.about_page,
+            ):
+                p.pack_forget()
+            self.hist_bar.pack_forget()
+            self._active_tab = "logs"
+            self._flush_dirty_tab("logs")
+            # Снимаем активное выделение в переключателе разделов, чтобы клик по прошлой вкладке сразу срабатывал
+            self.nav_seg.set("")
+            self.subtle_logs_btn.set_palette("#1c2233", "#252e45", "#334155", "#475569", "#cbd5e1")
+            self.logs_page.refresh_if_needed(force=True)
+            self.logs_page.pack(fill="both", expand=True)
 
     def _close_logs_to_prev_tab(self) -> None:
         target = self._prev_tab_before_logs or "lib"
@@ -1576,13 +2038,19 @@ class App(ctk.CTk):
         ):
             return
         self.player_visible = config.set_player_visible(next_val)
-        if self.player_visible:
-            self.player_bar.pack(side="bottom", fill="x", padx=18, pady=(0, 12), before=self.main_split)
-            self.player_splitter.pack(side="bottom", fill="x", padx=18, pady=(0, 2), before=self.main_split)
-        else:
-            self.player_splitter.pack_forget()
-            self.player_bar.pack_forget()
-        self._refresh_player_toggle_btn()
+        with freeze_window_redraw(self):
+            if self.player_visible:
+                self.player_bar.pack(side="bottom", fill="x", padx=18, pady=(0, 12), before=self.main_split)
+                self.player_splitter.pack(side="bottom", fill="x", padx=18, pady=(0, 2), before=self.main_split)
+                if not self._player_clip_applied:
+                    self._player_clip_applied = True
+                    enable_smooth_window_resize(self.player_bar)
+            else:
+                self.player_splitter.pack_forget()
+                self.player_bar.pack_forget()
+            self._refresh_player_toggle_btn()
+        self._known_overhead_h = None
+        self.after_idle(self._clamp_layout_to_window)
 
     def toggle_player_bar(self) -> None:
         self._set_player_visible(not self.player_visible)
@@ -1597,13 +2065,19 @@ class App(ctk.CTk):
 
     def toggle_notes_panel(self):
         self.notes_open = config.set_notes_panel_open(not self.notes_open)
-        if self.notes_open:
-            self.notes_panel.pack(side="right", fill="y", before=self.workspace)
-            self.notes_splitter.pack(side="right", fill="y", padx=2, before=self.workspace)
-        else:
-            self.notes_splitter.pack_forget()
-            self.notes_panel.pack_forget()
-        self._refresh_notes_toggle_btn()
+        with freeze_window_redraw(self):
+            if self.notes_open:
+                self._flush_dirty_tab("notes")
+                self.notes_panel.pack(side="right", fill="y", before=self.workspace)
+                self.notes_splitter.pack(side="right", fill="y", padx=2, before=self.workspace)
+                if not self._notes_clip_applied:
+                    self._notes_clip_applied = True
+                    enable_smooth_window_resize(self.notes_panel)
+            else:
+                self.notes_splitter.pack_forget()
+                self.notes_panel.pack_forget()
+            self._refresh_notes_toggle_btn()
+        self.after_idle(self._clamp_layout_to_window)
 
     def _build_library(self, page):
         """
@@ -1616,7 +2090,7 @@ class App(ctk.CTk):
         actions_w = max(148, min(310, int(self._layout.get("actions_w", 176))))
         cover_h = max(168, min(560, int(self._layout.get("cover_h", 254))))
         lib_box_h = max(162, min(310, int(self._layout.get("lib_box_h", 172))))
-        sel_box_h = max(220, min(390, int(self._layout.get("sel_box_h", 236))))
+        sel_box_h = max(274, min(430, int(self._layout.get("sel_box_h", 276))))
 
         # 1) Левая колонка: ПАПКИ (сверху) + ОБЛОЖКА ТРЕКА (снизу)
         self.left_col = ctk.CTkFrame(page, fg_color="transparent", width=folders_w)
@@ -1709,6 +2183,7 @@ class App(ctk.CTk):
         self.folders_card_title.pack(side="left")
 
         self.folders = make_tree(self.folders_card, show="tree", selectmode="browse")
+        self.folders.holder.grid_propagate(False)
         self.folders.holder.pack(fill="both", expand=True, padx=8, pady=(0, 8))
         self.folders.bind("<<TreeviewSelect>>", self._on_folder_select)
 
@@ -1746,15 +2221,17 @@ class App(ctk.CTk):
             text_color=MUTED,
             font=ctk.CTkFont(size=10, weight="bold"),
             anchor="w",
+            height=18,
         )
-        self.act_lib_title.pack(fill="x", padx=12, pady=(10, 6))
+        self.act_lib_title.pack(fill="x", padx=12, pady=(8, 4))
 
         self._lib_action_btns: list[tuple[AnimatedButton, str]] = []
-        for key, cmd, tip_key in (
+        lib_specs = (
             ("tb_new_folder", self.new_folder, "tip_new_folder"),
             ("tb_refresh", self.refresh, "tip_refresh_lib"),
             ("tb_root", self.change_root, "tip_change_root"),
-        ):
+        )
+        for l_idx, (key, cmd, tip_key) in enumerate(lib_specs):
             if key == "tb_refresh":
                 # Кнопка «↻ Обновить» с анимацией нажатия и синими электрическими искорками (скриншот 4)
                 btn = BlueRefreshButton(
@@ -1787,7 +2264,7 @@ class App(ctk.CTk):
                     font=ctk.CTkFont(size=12),
                     command=cmd,
                 )
-            btn.pack(fill="x", padx=10, pady=(0, 6))
+            btn.pack(fill="x", padx=10, pady=(0, 4 if l_idx == len(lib_specs) - 1 else 5))
             bind_tooltip(btn, lambda tk_k=tip_key: tr(tk_k, self.lang))
             self._lib_action_btns.append((btn, key))
 
@@ -1820,8 +2297,9 @@ class App(ctk.CTk):
             text_color=MUTED,
             font=ctk.CTkFont(size=10, weight="bold"),
             anchor="w",
+            height=18,
         )
-        self.act_sel_title.pack(fill="x", padx=12, pady=(10, 2))
+        self.act_sel_title.pack(fill="x", padx=12, pady=(8, 2))
 
         self.act_sel_badge = ctk.CTkLabel(
             self.sel_actions_box,
@@ -1829,25 +2307,66 @@ class App(ctk.CTk):
             text_color="#64748b",
             font=ctk.CTkFont(size=11),
             anchor="w",
-            wraplength=max(110, actions_w - 28),
+            height=18,
+            wraplength=max(110, actions_w - 20),
             justify="left",
         )
-        self.act_sel_badge.pack(fill="x", padx=12, pady=(0, 8))
+        self.act_sel_badge.pack(fill="x", padx=10, pady=(0, 6))
+
+        # Лёгкий вертикальный прокручиваемый блок кнопок с авто-скрываемым скроллбаром
+        self._sel_scroll_wrap = tk.Frame(self.sel_actions_box, bg=CARD_BG, highlightthickness=0, bd=0)
+        self._sel_scroll_wrap.pack(fill="both", expand=True, padx=4, pady=(0, 6))
+        self._sel_scroll_wrap.grid_rowconfigure(0, weight=1)
+        self._sel_scroll_wrap.grid_columnconfigure(0, weight=1)
+
+        self._sel_actions_canvas = tk.Canvas(
+            self._sel_scroll_wrap,
+            bg=CARD_BG,
+            highlightthickness=0,
+            bd=0,
+            yscrollincrement=1,
+            takefocus=0,
+        )
+        self._sel_actions_canvas.grid(row=0, column=0, sticky="nsew")
+
+        self._sel_actions_vsb = ctk.CTkScrollbar(
+            self._sel_scroll_wrap,
+            orientation="vertical",
+            width=10,
+            command=self._sel_actions_canvas.yview,
+            fg_color="transparent",
+            button_color=BTN_BG,
+            button_hover_color=BTN_HOVER,
+        )
+        self._sel_actions_canvas.configure(yscrollcommand=self._sel_actions_vsb.set)
+
+        self._sel_actions_inner = tk.Frame(
+            self._sel_actions_canvas,
+            bg=CARD_BG,
+            highlightthickness=0,
+            bd=0,
+        )
+        self._sel_actions_win_id = self._sel_actions_canvas.create_window(
+            (0, 0), window=self._sel_actions_inner, anchor="nw"
+        )
 
         self._sel_action_btns: list[tuple[AnimatedButton, str, bool]] = []
-        for key, cmd, is_danger, tip_key in (
+        action_specs = (
             ("act_play", self.play_selected, False, "tip_play_mini"),
+            ("act_bpm_key", self.open_bpm_key_dialog, False, "tip_bpm_key_edit"),
             ("tb_move", self.move_dialog, False, "tip_move"),
             ("tb_rename", self.rename_selected, False, "tip_rename"),
             ("tb_delete", lambda: self.delete_selected(tracks_only=False), True, "tip_delete"),
-        ):
+        )
+        last_act_idx = len(action_specs) - 1
+        for idx, (key, cmd, is_danger, tip_key) in enumerate(action_specs):
             fg = "#261a20" if is_danger else BTN_BG
             hov = "#3b222a" if is_danger else BTN_HOVER
             brd = "#4b2c35" if is_danger else BTN_BORDER
             hbrd = "#f87171" if is_danger else "#64748b"
             tcol = "#fca5a5" if is_danger else FG
             btn = AnimatedButton(
-                self.sel_actions_box,
+                self._sel_actions_inner,
                 text=tr(key, self.lang),
                 anchor="w",
                 height=34,
@@ -1861,9 +2380,14 @@ class App(ctk.CTk):
                 font=ctk.CTkFont(size=12, weight="bold" if key == "act_play" else "normal"),
                 command=cmd,
             )
-            btn.pack(fill="x", padx=10, pady=(0, 6))
+            btn.pack(fill="x", padx=6, pady=(0, 2 if idx == last_act_idx else 5))
             bind_tooltip(btn, lambda tk_k=tip_key: tr(tk_k, self.lang))
             self._sel_action_btns.append((btn, key, is_danger))
+
+        self._sel_actions_canvas.bind("<Configure>", self._on_sel_actions_canvas_configure)
+        self._sel_actions_inner.bind("<Configure>", lambda _e: self._sync_sel_actions_scroll())
+        self.sel_actions_box.bind("<Configure>", lambda _e: self._sync_sel_actions_scroll())
+        self._bind_mousewheel_recursive(self.sel_actions_box, self._on_sel_actions_mousewheel)
 
         # Сплиттер под блоком «ДЕЙСТВИЯ» (нижняя красная линия в средней колонке со скриншота 1)
         self.split_sel_bottom = SplitterBar(
@@ -1897,9 +2421,13 @@ class App(ctk.CTk):
             border_color="#2d3448",
             corner_radius=12,
         )
+        self.tracks_card = tracks_card
+        tracks_card.pack_propagate(False)
         tracks_card.pack(side="left", fill="both", expand=True)
 
-        t_head = ctk.CTkFrame(tracks_card, fg_color="transparent")
+        t_head = ctk.CTkFrame(tracks_card, fg_color="transparent", height=28)
+        self.t_head = t_head
+        t_head.pack_propagate(False)
         t_head.pack(fill="x", padx=12, pady=(10, 6))
         self.tracks_card_title = ctk.CTkLabel(
             t_head,
@@ -2070,8 +2598,10 @@ class App(ctk.CTk):
         self.tracks.column("bitrate", width=84, minwidth=76, anchor="center", stretch=False)
         self.tracks.column("size", width=56, minwidth=50, anchor="e", stretch=False)
         self.tracks.column("date", width=128, minwidth=116, anchor="center", stretch=False)
+        self.tracks.holder.grid_propagate(False)
         self.tracks.holder.pack(fill="both", expand=True, padx=8, pady=(0, 8))
 
+        self.tracks_card.bind("<Configure>", self._on_tracks_card_configure)
         self.tracks.bind("<Configure>", self._on_tracks_tree_configure)
         self.tracks.bind("<Double-1>", self.play_selected)
         self.tracks.bind("<Delete>", lambda _e: self.delete_selected(tracks_only=True))
@@ -2095,13 +2625,381 @@ class App(ctk.CTk):
         # Инициализируем виниловую заглушку обложки до первого клика по треку
         self._show_cover_for_track(None)
 
+    def _bind_mousewheel_recursive(self, widget: tk.Misc, handler) -> None:
+        """Локально привязывает `<MouseWheel>` ко всем дочерним виджетам области прокрутки."""
+        try:
+            widget.bind("<MouseWheel>", handler, add="+")
+            for ch in widget.winfo_children():
+                self._bind_mousewheel_recursive(ch, handler)
+        except tk.TclError:
+            pass
+
+    def _on_sel_actions_mousewheel(self, e) -> str | None:
+        """Прокручивает панель «ДЕЙСТВИЯ» только при наличии вертикального переполнения."""
+        canvas = getattr(self, "_sel_actions_canvas", None)
+        if canvas is None:
+            return None
+        try:
+            lo, hi = canvas.yview()
+            if lo <= 0.0 and hi >= 1.0:
+                return None
+            delta = int(getattr(e, "delta", 0) or 0)
+            if delta == 0:
+                return None
+            units = -1 if delta > 0 else 1
+            steps = max(1, abs(delta) // 120)
+            canvas.yview_scroll(units * steps * 20, "units")
+            return "break"
+        except tk.TclError:
+            return None
+
+    def _on_sel_actions_canvas_configure(self, e=None) -> None:
+        canvas = getattr(self, "_sel_actions_canvas", None)
+        if canvas is None:
+            return
+        try:
+            cw = int(e.width) if e is not None else int(canvas.winfo_width())
+            if cw > 4:
+                canvas.itemconfigure(self._sel_actions_win_id, width=cw)
+        except tk.TclError:
+            pass
+        self._sync_sel_actions_scroll()
+
+    def _sync_sel_actions_scroll(self) -> None:
+        """Обновляет `scrollregion` и авто-скрытие скроллбара панели «ДЕЙСТВИЯ»."""
+        canvas = getattr(self, "_sel_actions_canvas", None)
+        inner = getattr(self, "_sel_actions_inner", None)
+        vsb = getattr(self, "_sel_actions_vsb", None)
+        if canvas is None or inner is None or vsb is None:
+            return
+        try:
+            content_h = max(1, int(inner.winfo_reqheight()))
+            viewport_h = int(canvas.winfo_height())
+            cw = int(canvas.winfo_width())
+            if cw > 4:
+                canvas.itemconfigure(self._sel_actions_win_id, width=cw)
+            canvas.configure(scrollregion=(0, 0, max(1, cw), content_h))
+            if viewport_h <= 2:
+                return
+            need_scroll = content_h > viewport_h + 1
+            mapped = bool(vsb.winfo_manager())
+            if need_scroll and not mapped:
+                vsb.grid(row=0, column=1, sticky="ns", padx=(2, 2), pady=(0, 2))
+            elif not need_scroll and mapped:
+                vsb.grid_remove()
+            if not need_scroll:
+                canvas.yview_moveto(0.0)
+        except tk.TclError:
+            pass
+
+    def _ui_scaling(self) -> float:
+        """Возвращает текущий коэффициент DPI-масштабирования CustomTkinter."""
+        for target in (getattr(self, "actions_col", None), getattr(self, "main_split", None)):
+            if target is not None:
+                try:
+                    s = float(ctk.ScalingTracker.get_widget_scaling(target))
+                    if s > 0:
+                        return s
+                except Exception:
+                    pass
+        try:
+            s = float(ctk.ScalingTracker.get_window_scaling(self))
+            if s > 0:
+                return s
+        except Exception:
+            pass
+        return 1.0
+
+    def _logical_size(self, widget: tk.Misc, fallback_w: int, fallback_h: int) -> tuple[int, int]:
+        """Возвращает логические размеры виджета CustomTkinter с учётом DPI-масштаба."""
+        try:
+            pw = int(widget.winfo_width())
+            ph = int(widget.winfo_height())
+            if pw > 16 and ph > 16:
+                s = self._ui_scaling()
+                return max(1, int(round(pw / s))), max(1, int(round(ph / s)))
+        except Exception:
+            pass
+        return fallback_w, fallback_h
+
+    def _window_logical_size(self) -> tuple[int, int]:
+        """Возвращает текущие логические размеры главного окна."""
+        fb_w, fb_h = self._last_size
+        try:
+            s = self._ui_scaling()
+            lw = int(round(fb_w / s))
+            lh = int(round(fb_h / s))
+            if lw >= 400 and lh >= 300:
+                return lw, lh
+        except Exception:
+            pass
+        return self._logical_size(self, 1280, 800)
+
+    def _main_split_logical_w(self) -> int:
+        win_w, _ = self._window_logical_size()
+        return max(400, win_w - 36)
+
+    def _actions_col_logical_h(self) -> int:
+        _, win_h = self._window_logical_size()
+        s = self._ui_scaling()
+        # Если главное окно и actions_col уже синхронизированы, фиксируем точный системный overhead
+        try:
+            cur_win_h = int(round(int(self.winfo_height()) / s))
+            cur_act_h = int(round(int(self.actions_col.winfo_height()) / s))
+            if (
+                not self._is_resizing
+                and cur_win_h >= 300
+                and cur_act_h >= 120
+                and abs(cur_win_h - win_h) <= 2
+            ):
+                self._known_overhead_h = max(120, cur_win_h - cur_act_h)
+        except Exception:
+            pass
+
+        if self._known_overhead_h is not None:
+            return max(200, win_h - self._known_overhead_h)
+
+        # Точная оценка до первого маппинга: 278 (hdr + hero + nav + paddings) + player_bar + splitters
+        p_h = (int(self._applied_layout.get("player_h", 58)) + 23) if self.player_visible else 0
+        extra_h = (int(self._layout.get("hero_extra", 0)) * 11) // 12
+        return max(200, win_h - (278 + p_h + extra_h))
+
+    def _clamp_layout_to_window(self) -> None:
+        """
+        Динамически ограничивает ширины и высоты панелей под текущий размер окна,
+        гарантируя, что `tracks_card >= 220 px`, все сплиттеры и панели остаются видимыми,
+        а вертикальные блоки `actions_col` и `left_col` не выталкиваются за границы.
+        """
+        if self._closing:
+            return
+        main_w = self._main_split_logical_w()
+
+        # 1) Горизонтальные границы: сохраняем минимум 220 px для tracks_card
+        notes_w = max(DJNotesPanel.MIN_WIDTH, min(DJNotesPanel.MAX_WIDTH, int(self._layout.get("notes_w", 328))))
+        if self.notes_open:
+            max_notes_for_win = max(
+                DJNotesPanel.MIN_WIDTH,
+                min(
+                    DJNotesPanel.MAX_WIDTH,
+                    main_w
+                    - self.NOTES_SPLITTER_W
+                    - (self.MIN_FOLDERS_W + self.MIN_ACTIONS_W + self.MIN_TRACKS_PANEL_W + self.LIB_SPLITTERS_W),
+                ),
+            )
+            notes_w = min(notes_w, max_notes_for_win)
+            ws_w = max(
+                self.MIN_FOLDERS_W + self.MIN_ACTIONS_W + self.MIN_TRACKS_PANEL_W + self.LIB_SPLITTERS_W,
+                main_w - notes_w - self.NOTES_SPLITTER_W,
+            )
+        else:
+            ws_w = main_w
+
+        folders_w = max(self.MIN_FOLDERS_W, min(self.MAX_FOLDERS_W, int(self._layout.get("folders_w", 236))))
+        actions_w = max(self.MIN_ACTIONS_W, min(self.MAX_ACTIONS_W, int(self._layout.get("actions_w", 176))))
+        max_side_sum = max(
+            self.MIN_FOLDERS_W + self.MIN_ACTIONS_W,
+            ws_w - self.LIB_SPLITTERS_W - self.MIN_TRACKS_PANEL_W,
+        )
+        if folders_w + actions_w > max_side_sum:
+            excess = (folders_w + actions_w) - max_side_sum
+            cut_f = min(excess, folders_w - self.MIN_FOLDERS_W)
+            folders_w -= cut_f
+            excess -= cut_f
+            if excess > 0:
+                cut_a = min(excess, actions_w - self.MIN_ACTIONS_W)
+                actions_w -= cut_a
+
+        # 2) Вертикальные границы в actions_col и left_col
+        avail_h = self._actions_col_logical_h()
+        max_lib = max(
+            self.MIN_LIB_BOX_H,
+            min(self.MAX_LIB_BOX_H, avail_h - self.MIN_SEL_BOX_H - self.ACTIONS_SPLITTERS_H),
+        )
+        lib_h = max(self.MIN_LIB_BOX_H, min(max_lib, int(self._layout.get("lib_box_h", 172))))
+        max_sel = max(
+            self.MIN_SEL_BOX_H,
+            min(self.MAX_SEL_BOX_H, avail_h - lib_h - self.ACTIONS_SPLITTERS_H),
+        )
+        sel_h = max(self.MIN_SEL_BOX_H, min(max_sel, int(self._layout.get("sel_box_h", 276))))
+
+        min_cov = self.MIN_COVER_H if avail_h >= self.MIN_COVER_H + 92 else max(120, avail_h - 92)
+        max_cov = max(min_cov, min(self.MAX_COVER_H, avail_h - 92))
+        cover_h = max(min_cov, min(max_cov, int(self._layout.get("cover_h", 254))))
+
+        try:
+            cov_changed = False
+            sel_changed = False
+            if self.notes_open and self._applied_layout.get("notes_w") != notes_w:
+                self._applied_layout["notes_w"] = notes_w
+                self.notes_panel.set_panel_width(notes_w, finalize=not self._is_resizing)
+
+            if self._applied_layout.get("folders_w") != folders_w:
+                self._applied_layout["folders_w"] = folders_w
+                self.left_col.configure(width=folders_w)
+                self.cover_track_lbl.configure(wraplength=max(136, folders_w - 22))
+                cov_changed = True
+
+            if self._applied_layout.get("actions_w") != actions_w:
+                self._applied_layout["actions_w"] = actions_w
+                self.actions_col.configure(width=actions_w)
+                self.act_sel_badge.configure(wraplength=max(110, actions_w - 20))
+                sel_changed = True
+
+            if self._applied_layout.get("lib_box_h") != lib_h:
+                self._applied_layout["lib_box_h"] = lib_h
+                self.lib_box.configure(height=lib_h)
+
+            if self._applied_layout.get("sel_box_h") != sel_h:
+                self._applied_layout["sel_box_h"] = sel_h
+                self.sel_actions_box.configure(height=sel_h)
+                sel_changed = True
+
+            if self._applied_layout.get("cover_h") != cover_h:
+                self._applied_layout["cover_h"] = cover_h
+                self.cover_card.configure(height=cover_h)
+                cov_changed = True
+
+            if cov_changed:
+                self._refresh_cover_image_size(fast=self._is_resizing)
+            if sel_changed:
+                self._sync_sel_actions_scroll()
+        except tk.TclError:
+            pass
+
+    def _on_tracks_card_configure(self, e=None) -> None:
+        if e is not None and e.widget is not self.tracks_card:
+            return
+        if self._is_resizing or self._is_dragging_splitter or is_ctk_resize_active():
+            if self._t_head_job is None:
+                try:
+                    self._t_head_job = self.after(32, self._flush_t_head_configure)
+                except tk.TclError:
+                    self._t_head_job = None
+            return
+        self._sync_t_head_layout()
+
+    def _flush_t_head_configure(self) -> None:
+        self._t_head_job = None
+        self._sync_t_head_layout()
+
+    def _sync_t_head_layout(self, avail_w: int | None = None) -> None:
+        """
+        Адаптирует шапку `t_head` под ширину `tracks_card`, сохраняя все элементы
+        (включая `track_sort_lbl`) на обычных окнах (в т.ч. `1280×800`) и гарантируя,
+        что ни один видимый дочерний виджет не выходит за границы `t_head` вплоть до `220 px`.
+        """
+        if self._closing or not hasattr(self, "tracks_card"):
+            return
+        try:
+            if avail_w is None:
+                card_w, _ = self._logical_size(self.tracks_card, 640, 400)
+            else:
+                card_w = int(avail_w)
+            if card_w < 80:
+                return
+
+            inner_w = max(120, card_w - 24)
+            s = self._ui_scaling()
+            has_sel = bool(self.checked_tracks)
+
+            title_w = max(36, int(round(self.tracks_card_title.winfo_reqwidth() / s)))
+            left_req = title_w
+            if has_sel:
+                sel_lbl_w = int(round(self.track_sel_label.winfo_reqwidth() / s))
+                clr_btn_w = max(54, int(round(self.track_clear_sel_btn.winfo_reqwidth() / s)))
+                left_req += sel_lbl_w + 10 + clr_btn_w + 6
+
+            count_w = int(round(self.count_label.winfo_reqwidth() / s))
+            sort_lbl_w = int(round(self.track_sort_lbl.winfo_reqwidth() / s))
+
+            pad_x = (6, 8)
+            full_req = left_req + count_w + sort_lbl_w + 145 + 142 + 28
+            if card_w >= 560 and full_req <= inner_w:
+                mode = 0
+                search_w, sort_w = 145, 142
+                show_count, show_sort_lbl, show_sort_menu = True, True, True
+            else:
+                pad_x = (4, 6)
+                avail_all = inner_w - (left_req + count_w + sort_lbl_w + 22)
+                if avail_all >= 196:
+                    # Сохраняем все 5 элементов шапки (в т.ч. «Сортировка:» на 1280x800 при ~472 px)
+                    mode = 1
+                    search_w = min(145, max(96, (avail_all - 4) // 2))
+                    sort_w = min(142, max(100, avail_all - search_w))
+                    show_count, show_sort_lbl, show_sort_menu = True, True, True
+                else:
+                    pad_x = (4, 4)
+                    show_sort_lbl = False
+                    avail_no_lbl = inner_w - (left_req + count_w + 18)
+                    if avail_no_lbl >= 188:
+                        mode = 2
+                        search_w = min(124, max(90, (avail_no_lbl - 4) // 2))
+                        sort_w = min(124, max(98, avail_no_lbl - search_w))
+                        show_count, show_sort_menu = True, True
+                    else:
+                        show_count = False
+                        avail_min = inner_w - (left_req + 18)
+                        if avail_min >= 140:
+                            mode = 3
+                            search_w = min(110, max(68, (avail_min - 4) // 2))
+                            sort_w = min(110, max(68, avail_min - search_w))
+                            show_sort_menu = True
+                        else:
+                            mode = 4
+                            show_sort_menu = False
+                            search_w = max(56, min(110, inner_w - left_req - 12))
+                            sort_w = 68
+
+            state = (self.lang, mode, show_count, show_sort_lbl, show_sort_menu, search_w, sort_w, has_sel, pad_x)
+            if state == self._t_head_state:
+                return
+            self._t_head_state = state
+            self._t_head_mode = mode
+
+            self.track_search_entry.configure(width=search_w)
+            self.track_sort_menu.configure(width=sort_w)
+
+            for w in (self.count_label, self.track_sort_menu, self.track_sort_lbl, self.track_search_entry):
+                w.pack_forget()
+
+            if show_count:
+                self.count_label.pack(side="right")
+            if show_sort_menu:
+                self.track_sort_menu.pack(side="right", padx=pad_x)
+            if show_sort_lbl:
+                self.track_sort_lbl.pack(side="right")
+            self.track_search_entry.pack(side="right", padx=pad_x)
+        except tk.TclError:
+            pass
+
     def _on_tracks_tree_configure(self, e) -> None:
         """
-        Плавное адаптивное поведение таблицы без пинг-понга `<Configure>`:
-        • если ширина >= 716 px — колонка «Название» растягивается нативно силами Си-ядра Tk (`stretch=True`);
-        • если ширина < 716 px — фиксируется минимальная ширина `230 px` (`stretch=False`) и появляется нижний ползунок.
+        Коалесцированный расчёт ширины колонки «Название»: во время активного ресайза
+        или перетаскивания разделителя откладывает пересчёт колонок, исключая каскады.
         """
         avail = int(e.width)
+        if avail < 80:
+            return
+        self._pending_tracks_avail = avail
+        if self._is_resizing or self._is_dragging_splitter or is_ctk_resize_active():
+            if self._tracks_cfg_job is None:
+                try:
+                    self._tracks_cfg_job = self.after(35, self._apply_tracks_tree_columns)
+                except tk.TclError:
+                    self._tracks_cfg_job = None
+            return
+        self._apply_tracks_tree_columns(force=False)
+
+    def _apply_tracks_tree_columns(self, *, force: bool = False) -> None:
+        self._tracks_cfg_job = None
+        if self._closing:
+            return
+        if not force and (self._is_resizing or self._is_dragging_splitter or is_ctk_resize_active()):
+            return
+        try:
+            avail = self._pending_tracks_avail or int(self.tracks.winfo_width())
+        except tk.TclError:
+            return
         if avail < 80:
             return
         want_narrow = avail < self.TRACKS_MIN_TOTAL_W
@@ -2119,51 +3017,104 @@ class App(ctk.CTk):
                     )
             except tk.TclError:
                 pass
-        elif not want_narrow and not self._is_dragging_splitter and not self._is_resizing:
+        elif not want_narrow:
             try:
                 target_w = max(230, avail - self.TRACKS_FIXED_COLS_W - 2)
-                if abs(int(self.tracks.column("name", "width")) - target_w) > 8:
+                if force or abs(int(self.tracks.column("name", "width")) - target_w) > 8:
                     self.tracks.column("name", width=target_w)
             except tk.TclError:
                 pass
 
     def _drag_folders_splitter(self, delta_x: int) -> None:
-        w = max(170, min(540, int(self._layout["folders_w"]) + delta_x))
+        main_w = self._main_split_logical_w()
+        notes_occ = (
+            int(self._applied_layout.get("notes_w", self._layout["notes_w"])) + self.NOTES_SPLITTER_W
+            if self.notes_open
+            else 0
+        )
+        ws_w = main_w - notes_occ
+        cur_act = int(self._applied_layout.get("actions_w", self._layout["actions_w"]))
+        dyn_max = max(
+            self.MIN_FOLDERS_W,
+            min(self.MAX_FOLDERS_W, ws_w - self.LIB_SPLITTERS_W - cur_act - self.MIN_TRACKS_PANEL_W),
+        )
+        base_w = int(self._applied_layout.get("folders_w", self._layout["folders_w"]))
+        w = max(self.MIN_FOLDERS_W, min(dyn_max, base_w + delta_x))
         self._layout["folders_w"] = w
+        self._applied_layout["folders_w"] = w
         self.left_col.configure(width=w)
+        self.cover_track_lbl.configure(wraplength=max(136, w - 22))
         self._refresh_cover_image_size(fast=True)
 
     def _drag_actions_splitter(self, delta_x: int) -> None:
-        w = max(148, min(310, int(self._layout["actions_w"]) + delta_x))
+        main_w = self._main_split_logical_w()
+        notes_occ = (
+            int(self._applied_layout.get("notes_w", self._layout["notes_w"])) + self.NOTES_SPLITTER_W
+            if self.notes_open
+            else 0
+        )
+        ws_w = main_w - notes_occ
+        cur_fol = int(self._applied_layout.get("folders_w", self._layout["folders_w"]))
+        dyn_max = max(
+            self.MIN_ACTIONS_W,
+            min(self.MAX_ACTIONS_W, ws_w - self.LIB_SPLITTERS_W - cur_fol - self.MIN_TRACKS_PANEL_W),
+        )
+        base_w = int(self._applied_layout.get("actions_w", self._layout["actions_w"]))
+        w = max(self.MIN_ACTIONS_W, min(dyn_max, base_w + delta_x))
         self._layout["actions_w"] = w
+        self._applied_layout["actions_w"] = w
         self.actions_col.configure(width=w)
+        self.act_sel_badge.configure(wraplength=max(110, w - 20))
+        self._sync_sel_actions_scroll()
 
     def _drag_cover_splitter(self, delta_y: int) -> None:
-        try:
-            col_h = int(self.left_col.winfo_height())
-            dyn_max = max(280, min(580, col_h - 96)) if col_h > 220 else 560
-        except tk.TclError:
-            dyn_max = 560
-        h = max(168, min(dyn_max, int(self._layout["cover_h"]) - delta_y))
+        avail_h = self._actions_col_logical_h()
+        min_cov = self.MIN_COVER_H if avail_h >= self.MIN_COVER_H + 92 else max(120, avail_h - 92)
+        dyn_max = max(min_cov, min(self.MAX_COVER_H, avail_h - 92))
+        base_h = int(self._applied_layout.get("cover_h", self._layout["cover_h"]))
+        h = max(min_cov, min(dyn_max, base_h - delta_y))
         self._layout["cover_h"] = h
+        self._applied_layout["cover_h"] = h
         self.cover_card.configure(height=h)
         self._refresh_cover_image_size(fast=True)
 
     def _drag_lib_box_splitter(self, delta_y: int) -> None:
-        h = max(162, min(310, int(self._layout["lib_box_h"]) + delta_y))
+        avail_h = self._actions_col_logical_h()
+        dyn_max = max(
+            self.MIN_LIB_BOX_H,
+            min(self.MAX_LIB_BOX_H, avail_h - self.MIN_SEL_BOX_H - self.ACTIONS_SPLITTERS_H),
+        )
+        base_h = int(self._applied_layout.get("lib_box_h", self._layout["lib_box_h"]))
+        h = max(self.MIN_LIB_BOX_H, min(dyn_max, base_h + delta_y))
         self._layout["lib_box_h"] = h
+        self._applied_layout["lib_box_h"] = h
         self.lib_box.configure(height=h)
+        cur_sel = int(self._applied_layout.get("sel_box_h", self._layout["sel_box_h"]))
+        max_sel = max(self.MIN_SEL_BOX_H, avail_h - h - self.ACTIONS_SPLITTERS_H)
+        if cur_sel > max_sel:
+            self._applied_layout["sel_box_h"] = max_sel
+            self.sel_actions_box.configure(height=max_sel)
+        self._sync_sel_actions_scroll()
 
     def _drag_sel_box_splitter(self, delta_y: int) -> None:
-        h = max(220, min(390, int(self._layout["sel_box_h"]) + delta_y))
+        avail_h = self._actions_col_logical_h()
+        cur_lib = int(self._applied_layout.get("lib_box_h", self._layout["lib_box_h"]))
+        dyn_max = max(
+            self.MIN_SEL_BOX_H,
+            min(self.MAX_SEL_BOX_H, avail_h - cur_lib - self.ACTIONS_SPLITTERS_H),
+        )
+        base_h = int(self._applied_layout.get("sel_box_h", self._layout["sel_box_h"]))
+        h = max(self.MIN_SEL_BOX_H, min(dyn_max, base_h + delta_y))
         self._layout["sel_box_h"] = h
+        self._applied_layout["sel_box_h"] = h
         self.sel_actions_box.configure(height=h)
+        self._sync_sel_actions_scroll()
 
     def _cover_target_px(self) -> int:
-        col_w = int(self._layout.get("folders_w", 236))
-        card_h = int(self._layout.get("cover_h", 254))
+        col_w = int(self._applied_layout.get("folders_w", self._layout.get("folders_w", 236)))
+        card_h = int(self._applied_layout.get("cover_h", self._layout.get("cover_h", 254)))
         # Позволяем растягивать обложку вплоть до крупного квадрата 440×440 пикселей
-        return max(96, min(col_w - 22, card_h - 76, 440))
+        return max(72, min(col_w - 22, card_h - 86, 440))
 
     def _get_cover_master(self, path: Path | None, ext: str = "") -> Image.Image:
         if path is None:
@@ -2394,6 +3345,7 @@ class App(ctk.CTk):
         self.hist.column("artist", width=165, minwidth=120, anchor="w")
         self.hist.column("date", width=132, minwidth=116, anchor="center", stretch=False)
         self.hist.column("status", width=134, minwidth=116, anchor="center", stretch=False)
+        self.hist.holder.grid_propagate(False)
         self.hist.holder.pack(fill="both", expand=True, padx=10, pady=(0, 6))
 
         self.hist.bind("<<TreeviewSelect>>", self._on_hist_select)
@@ -2807,6 +3759,66 @@ class App(ctk.CTk):
         self.about_logs_btn.pack(side="right", padx=(0, 6), pady=10)
         bind_tooltip(self.about_logs_btn, lambda: tr("tip_logs_btn", self.lang))
 
+    def _resolve_track_sources(self, track_path: Path | None) -> tuple[str, str]:
+        """Возвращает `(actual_source_url, origin_url)` для файла трека из БД истории или вшитых аудиотегов."""
+        if not track_path:
+            return ("", "")
+        src_u, org_u = db.find_sources_for_file(track_path)
+        if not src_u:
+            src_u, org_u = library.extract_source_urls(track_path)
+        return (src_u, org_u or src_u)
+
+    def _source_menu_entries(
+        self,
+        source_url: str,
+        origin_url: str,
+        fallback_cmd,
+    ) -> list[dict]:
+        """Формирует 1 или 2 пункта ПКМ для открытия фактического источника звука и исходной ссылки."""
+        src_u = (source_url or "").strip()
+        org_u = (origin_url or "").strip()
+        if not src_u:
+            return [{"label": tr("ctx_open_source", self.lang), "command": fallback_cmd}]
+
+        prov = library.provider_name_for_url(src_u)
+        lbl = (
+            tr("ctx_open_source_named", self.lang, provider=prov)
+            if prov
+            else tr("ctx_open_source", self.lang)
+        )
+        items = [{"label": lbl, "command": lambda u=src_u: webbrowser.open(u)}]
+        if org_u and org_u != src_u:
+            org_prov = library.provider_name_for_url(org_u) or "URL"
+            items.append({
+                "label": tr("ctx_open_origin_named", self.lang, provider=org_prov),
+                "command": lambda u=org_u: webbrowser.open(u),
+            })
+        return items
+
+    def open_selected_track_source(self) -> None:
+        """Открывает веб-страницу источника, откуда был скачан выбранный в библиотеке трек."""
+        sel = [Path(i) for i in self.tracks.selection() if not self._is_group_row(i)] or self._sel_tracks()
+        if not sel:
+            return
+        src_u, _org_u = self._resolve_track_sources(sel[0])
+        if src_u:
+            webbrowser.open(src_u)
+        else:
+            self._set_status(tr("msg_source_not_found", self.lang), error=True)
+
+    def open_history_selected_source(self) -> None:
+        """Открывает веб-страницу фактического источника выбранной записи из «Истории»."""
+        sel_ids = [i for i in self.hist.selection() if not self._is_group_row(i)] or self._sel_hist()
+        if not sel_ids:
+            self._set_status(tr("msg_select_hist", self.lang), error=True)
+            return
+        row = self.hist_rows.get(sel_ids[0])
+        src_u, _org_u = db.extract_urls_from_row(row)
+        if src_u:
+            webbrowser.open(src_u)
+        else:
+            self._set_status(tr("msg_source_not_found", self.lang), error=True)
+
     def _context_items_for(self, kind: str) -> list[dict | None]:
         if kind == "folder":
             return [
@@ -2826,6 +3838,9 @@ class App(ctk.CTk):
                 },
             ]
         if kind == "hist":
+            h_sel = [i for i in self.hist.selection() if not self._is_group_row(i)] or self._sel_hist()
+            h_row = self.hist_rows.get(h_sel[0]) if h_sel else None
+            h_src, h_org = db.extract_urls_from_row(h_row)
             return [
                 {"label": tr("ctx_play_hist", self.lang), "command": self.play_history_selected, "bold": True},
                 {
@@ -2837,12 +3852,15 @@ class App(ctk.CTk):
                     "text_color": FOLDER_BTN_TEXT,
                     "bold": True,
                 },
+                *self._source_menu_entries(h_src, h_org, self.open_history_selected_source),
                 None,
                 {"label": tr("ctx_redownload", self.lang), "command": self.redownload},
                 {"label": tr("ctx_copy_link", self.lang), "command": self.copy_link},
                 None,
                 {"label": tr("ctx_delete_hist", self.lang), "command": self.delete_history_item},
             ]
+        t_sel = [Path(i) for i in self.tracks.selection() if not self._is_group_row(i)] or self._sel_tracks()
+        t_src, t_org = self._resolve_track_sources(t_sel[0] if t_sel else None)
         return [
             {"label": tr("ctx_open", self.lang), "command": self.play_selected, "bold": True},
             {"label": tr("ctx_open_ext", self.lang), "command": self.play_selected_external},
@@ -2855,7 +3873,9 @@ class App(ctk.CTk):
                 "text_color": FOLDER_BTN_TEXT,
                 "bold": True,
             },
+            *self._source_menu_entries(t_src, t_org, self.open_selected_track_source),
             {"label": tr("ctx_open_cover", self.lang), "command": self.open_selected_track_cover},
+            {"label": tr("ctx_bpm_key", self.lang), "command": self.open_bpm_key_dialog},
             {"label": tr("ctx_add_to_note", self.lang), "command": self.add_selected_track_to_notes},
             None,
             {"label": tr("ctx_move_to", self.lang), "command": self.move_dialog},
@@ -2894,23 +3914,47 @@ class App(ctk.CTk):
             return
         self._last_size = cur
         self._is_resizing = True
+        set_ctk_resize_active(True)
+        self._clamp_layout_to_window()
         if self._resize_done_after is not None:
             try:
                 self.after_cancel(self._resize_done_after)
             except tk.TclError:
                 pass
-        self._resize_done_after = self.after(120, self._on_resize_finished)
+        self._resize_done_after = self.after(220, self._on_resize_finished)
 
     def _on_resize_finished(self) -> None:
         self._resize_done_after = None
         self._is_resizing = False
+        self._clamp_layout_to_window()
         try:
-            wrap = max(460, self.workspace.winfo_width() - 60)
-            self.hist_info.configure(wraplength=wrap)
-            self.bl_desc_lbl.configure(wraplength=wrap)
-            self.about_desc_lbl.configure(wraplength=wrap)
+            ws_w, _ = self._logical_size(self.workspace, 800, 400)
+            wrap = max(380, ws_w - 60)
+            if getattr(self, "_last_tab_wrap", None) != wrap:
+                self._last_tab_wrap = wrap
+                self.hist_info.configure(wraplength=wrap)
+                self.bl_desc_lbl.configure(wraplength=wrap)
+                self.about_desc_lbl.configure(wraplength=wrap)
+            if self.notes_open:
+                nw = int(self._applied_layout.get("notes_w", self._layout.get("notes_w", 328)))
+                self.notes_panel.set_panel_width(nw, finalize=True)
+            fol_w = int(self._applied_layout.get("folders_w", self._layout.get("folders_w", 236)))
+            act_w = int(self._applied_layout.get("actions_w", self._layout.get("actions_w", 176)))
+            self.cover_track_lbl.configure(wraplength=max(136, fol_w - 22))
+            self.act_sel_badge.configure(wraplength=max(110, act_w - 20))
+            self._refresh_cover_image_size(fast=False)
         except tk.TclError:
             pass
+        self._sync_t_head_layout()
+        self._sync_sel_actions_scroll()
+        self._apply_tracks_tree_columns(force=True)
+        try:
+            self.tracks._sync_hsb_visibility(force=True)
+            self.hist._sync_hsb_visibility(force=True)
+        except Exception:
+            pass
+        set_ctk_resize_active(False)
+        flush_ctk_redraw_batch()
 
     def _start_folder_pulse(self) -> None:
         if self._closing or self._folder_pulse_after is not None:
@@ -2939,7 +3983,11 @@ class App(ctk.CTk):
                 brd = lerp_color("#0c8760", FOLDER_BTN_BORDER_HI, amp * 0.72)
                 bg = lerp_color(FOLDER_BTN_BG, "#164138", amp * 0.4)
             try:
-                self.open_folder_btn.configure(border_color=brd, fg_color=bg)
+                if getattr(self.open_folder_btn, "_anim_t", 0.0) <= 0.05:
+                    self.open_folder_btn._paint_fast(bg, brd)
+                else:
+                    self.open_folder_btn._base_fg = bg
+                    self.open_folder_btn._base_border = brd
             except tk.TclError:
                 self._folder_pulse_after = None
                 return
@@ -2970,6 +4018,7 @@ class App(ctk.CTk):
             self._sel_had_items = False
             self.act_sel_badge.configure(text=tr("act_sel_none", self.lang), text_color="#64748b")
             self.sel_actions_box.configure(border_color=CARD_BORDER)
+        self._sync_sel_actions_scroll()
 
     # ════════════════════════════════════════════════════════════ обновления и язык
     def check_updates_async(self, manual: bool = False) -> None:
@@ -3068,123 +4117,186 @@ class App(ctk.CTk):
         self.set_language(value.lower())
 
     def set_language(self, lang: str):
-        next_lang = config.set_lang(lang)
+        norm = config.normalize_lang(lang)
+        if norm == self.lang and not self._dirty_lang_tabs:
+            return
+        next_lang = config.set_lang(norm)
         self.lang = next_lang
         self.apply_language()
 
-    def apply_language(self):
-        self._suppress_lang_cb = True
+    def _flush_dirty_tab(self, tab_code: str) -> None:
+        """Обновляет локализацию указанной вкладки/панели (вызывается мгновенно при открытии или в простое)."""
+        if tab_code not in self._dirty_lang_tabs:
+            return
+        self._dirty_lang_tabs.discard(tab_code)
+
+        if tab_code == "lib":
+            for btn, key in self._lib_action_btns:
+                lbl_txt = tr(key, self.lang)
+                if hasattr(btn, "set_resting_text"):
+                    btn.set_resting_text(lbl_txt)
+                else:
+                    btn.configure(text=lbl_txt)
+            for btn, key, _d in self._sel_action_btns:
+                btn.configure(text=tr(key, self.lang))
+            self.act_lib_title.configure(text=tr("act_sec_library", self.lang))
+            self.act_sel_title.configure(text=tr("act_sec_selection", self.lang))
+            self._update_action_context()
+            self.folders_card_title.configure(text=tr("card_folders", self.lang))
+            self.cover_card_title_lbl.configure(text=tr("cover_card_title", self.lang))
+            self._show_cover_for_track(self._cover_track_path)
+            self.tracks_card_title.configure(text=tr("card_tracks", self.lang))
+            self.track_sort_lbl.configure(text=tr("sort_label", self.lang))
+            self.track_search_entry.configure(placeholder_text=tr("search_placeholder", self.lang))
+            self.track_clear_sel_btn.configure(text=tr("btn_clear_sel", self.lang))
+            self.last_dl_play_btn.configure(text=tr("last_dl_play", self.lang))
+            self.last_dl_folder_btn.configure(text=tr("last_dl_folder", self.lang))
+            self.track_sort_menu.configure(values=[p[0] for p in track_sort_presets(self.lang)])
+            if self.folders.exists(str(self.root_dir)):
+                self.folders.item(
+                    str(self.root_dir),
+                    text="🏠 " + tr("root_suffix", self.lang, name=self.root_dir.name),
+                )
+            self.load_tracks(reload_disk=False)
+            self._sync_t_head_layout()
+            self._sync_sel_actions_scroll()
+        elif tab_code == "hist":
+            for btn, key in self._hist_toolbar_buttons:
+                btn.configure(text=tr(key, self.lang))
+            self.hist_card_title.configure(text=tr("card_history", self.lang))
+            self.hist_sort_lbl.configure(text=tr("sort_label", self.lang))
+            self.hist_clear_sel_btn.configure(text=tr("btn_clear_sel", self.lang))
+            self.hist_sort_menu.configure(values=[p[0] for p in hist_sort_presets(self.lang)])
+            self.load_history(reload_db=False)
+            if self._hist_info_is_default:
+                self.hist_info.configure(text=tr("hist_hint", self.lang))
+        elif tab_code == "blacklist":
+            self.bl_title_lbl.configure(text=tr("bl_title", self.lang))
+            self.bl_desc_lbl.configure(text=tr("bl_desc", self.lang))
+            self.bl_input.configure(placeholder_text=tr("bl_input_ph", self.lang))
+            self.bl_add_btn.configure(text=tr("bl_add_btn", self.lang))
+            self.bl_presets_lbl.configure(text=tr("bl_presets_lbl", self.lang))
+            self.bl_test_title_lbl.configure(text=tr("bl_test_title", self.lang))
+            self.bl_test_input.configure(placeholder_text=tr("bl_test_ph", self.lang))
+            self.bl_clean_folder_btn.configure(text=tr("bl_clean_folder_btn", self.lang))
+            self.bl_export_btn.configure(text=tr("backup_export_btn", self.lang))
+            self.bl_import_btn.configure(text=tr("backup_import_btn", self.lang))
+            self._refresh_blacklist_list()
+        elif tab_code == "guide":
+            self.guide_page.apply_language(self.lang, active=True)
+        elif tab_code == "about":
+            self.about_title_lbl.configure(text=f"{tr('about_title', self.lang)}  v{APP_VERSION}")
+            self.about_author_lbl.configure(text=tr("about_author", self.lang))
+            self.about_desc_lbl.configure(text=tr("about_desc", self.lang))
+            self.about_check_btn.configure(text=tr("about_check_btn", self.lang))
+            self.about_github_btn.configure(text=tr("about_github_btn", self.lang))
+            self.about_profile_btn.configure(text=tr("about_profile_btn", self.lang))
+            self.about_logs_btn.configure(text=tr("about_logs_btn", self.lang))
+            self._apply_update_result(self._update_info, manual=False)
+        elif tab_code == "logs":
+            self.logs_page.apply_language(self.lang)
+        elif tab_code == "notes":
+            self.notes_panel.apply_language(self.lang)
+
+    def _schedule_dirty_tab_warmup(self) -> None:
+        if self._lang_warm_after is not None:
+            try:
+                self.after_cancel(self._lang_warm_after)
+            except tk.TclError:
+                pass
+            self._lang_warm_after = None
+        if self._dirty_lang_tabs and not self._closing:
+            self._lang_warm_after = self.after(160, self._warm_one_dirty_tab)
+
+    def _warm_one_dirty_tab(self) -> None:
+        self._lang_warm_after = None
+        if self._closing or not self._dirty_lang_tabs:
+            return
+        if self._is_resizing or self._is_dragging_splitter:
+            self._schedule_dirty_tab_warmup()
+            return
+        nxt = next(iter(self._dirty_lang_tabs))
         try:
-            self.lang_seg.set(self.lang.upper())
-        finally:
-            self._suppress_lang_cb = False
+            self._flush_dirty_tab(nxt)
+        except tk.TclError:
+            pass
+        if self._dirty_lang_tabs:
+            self._lang_warm_after = self.after(120, self._warm_one_dirty_tab)
 
-        self.bridge_label.configure(
-            text=tr("bridge_online", self.lang, port=BRIDGE_PORT)
-            if self.bridge_online
-            else tr("bridge_offline", self.lang)
-        )
-        self.entry.configure(placeholder_text=tr("url_placeholder", self.lang))
-        self.paste_btn.configure(text=tr("btn_paste", self.lang))
-        self.download_btn.configure(text=tr("btn_download", self.lang))
-        self.download_wav_btn.configure(text=tr("btn_download_wav", self.lang))
-        self.sync_pick_btn.configure(text=tr("sync_pick_btn", self.lang))
-        self._refresh_format_menu()
-        self._refresh_bpm_controls()
-        self._refresh_key_mode_btn()
-        self._refresh_hq_controls()
-        self._refresh_sync_controls()
-        self._refresh_yt_menu()
-        self._update_save_label()
-        if self._status_is_default:
-            self.status.configure(text=tr("status_ready", self.lang), text_color=MUTED)
+    def apply_language(self):
+        """
+        Мгновенно и атомарно переключает язык видимого интерфейса без подвисаний:
+        обновляет видимую оболочку + активную вкладку внутри `freeze_window_redraw`,
+        а неактивные вкладки догревает лениво по одной в фоне (или сразу при клике).
+        """
+        if self._lang_warm_after is not None:
+            try:
+                self.after_cancel(self._lang_warm_after)
+            except tk.TclError:
+                pass
+            self._lang_warm_after = None
 
-        nav_vals = self._nav_values()
-        self.nav_seg.configure(values=nav_vals)
-        eff_tab = self._prev_tab_before_logs if self._active_tab == "logs" else self._active_tab
-        tab_key = {
-            "lib": "tab_library",
-            "hist": "tab_history",
-            "blacklist": "tab_blacklist",
-            "guide": "tab_guide",
-            "about": "tab_about",
-        }.get(eff_tab, "tab_library")
-        self.nav_seg.set(tr(tab_key, self.lang))
+        with freeze_window_redraw(self):
+            self._suppress_lang_cb = True
+            try:
+                self.lang_seg.set(self.lang.upper())
+            finally:
+                self._suppress_lang_cb = False
 
-        self.subtle_logs_btn.configure(text=tr("logs_btn_subtle", self.lang))
-        self.open_folder_btn.configure(text=tr("btn_open_dl_folder", self.lang))
-        self._refresh_player_toggle_btn()
-        self._refresh_notes_toggle_btn()
-
-        for btn, key in self._hist_toolbar_buttons:
-            btn.configure(text=tr(key, self.lang))
-        for btn, key in self._lib_action_btns:
-            lbl_txt = tr(key, self.lang)
-            if hasattr(btn, "set_resting_text"):
-                btn.set_resting_text(lbl_txt)
-            else:
-                btn.configure(text=lbl_txt)
-        for btn, key, _d in self._sel_action_btns:
-            btn.configure(text=tr(key, self.lang))
-
-        self.act_lib_title.configure(text=tr("act_sec_library", self.lang))
-        self.act_sel_title.configure(text=tr("act_sec_selection", self.lang))
-        self._update_action_context()
-
-        self.folders_card_title.configure(text=tr("card_folders", self.lang))
-        self.cover_card_title_lbl.configure(text=tr("cover_card_title", self.lang))
-        self._show_cover_for_track(self._cover_track_path)
-        self.tracks_card_title.configure(text=tr("card_tracks", self.lang))
-        self.hist_card_title.configure(text=tr("card_history", self.lang))
-        self.track_sort_lbl.configure(text=tr("sort_label", self.lang))
-        self.hist_sort_lbl.configure(text=tr("sort_label", self.lang))
-        self.track_search_entry.configure(placeholder_text=tr("search_placeholder", self.lang))
-        self.track_clear_sel_btn.configure(text=tr("btn_clear_sel", self.lang))
-        self.hist_clear_sel_btn.configure(text=tr("btn_clear_sel", self.lang))
-        self.last_dl_play_btn.configure(text=tr("last_dl_play", self.lang))
-        self.last_dl_folder_btn.configure(text=tr("last_dl_folder", self.lang))
-
-        self.track_sort_menu.configure(values=[p[0] for p in track_sort_presets(self.lang)])
-        self.hist_sort_menu.configure(values=[p[0] for p in hist_sort_presets(self.lang)])
-        self._rebuild_context_menus()
-
-        if self.folders.exists(str(self.root_dir)):
-            self.folders.item(
-                str(self.root_dir),
-                text="🏠 " + tr("root_suffix", self.lang, name=self.root_dir.name),
+            self.bridge_label.configure(
+                text=tr("bridge_online", self.lang, port=BRIDGE_PORT)
+                if self.bridge_online
+                else tr("bridge_offline", self.lang)
             )
+            self.entry.configure(placeholder_text=tr("url_placeholder", self.lang))
+            self.paste_btn.configure(text=tr("btn_paste", self.lang))
+            self.download_btn.configure(text=tr("btn_download", self.lang))
+            self.download_wav_btn.configure(text=tr("btn_download_wav", self.lang))
+            self.sync_pick_btn.configure(text=tr("sync_pick_btn", self.lang))
+            self._refresh_format_menu()
+            self._refresh_bpm_controls()
+            self._refresh_key_mode_btn()
+            self._refresh_hq_controls()
+            self._refresh_sync_controls()
+            self._refresh_yt_menu()
+            self._update_save_label()
+            if self._status_is_default:
+                self.status.configure(text=tr("status_ready", self.lang), text_color=MUTED)
 
-        self.bl_title_lbl.configure(text=tr("bl_title", self.lang))
-        self.bl_desc_lbl.configure(text=tr("bl_desc", self.lang))
-        self.bl_input.configure(placeholder_text=tr("bl_input_ph", self.lang))
-        self.bl_add_btn.configure(text=tr("bl_add_btn", self.lang))
-        self.bl_presets_lbl.configure(text=tr("bl_presets_lbl", self.lang))
-        self.bl_test_title_lbl.configure(text=tr("bl_test_title", self.lang))
-        self.bl_test_input.configure(placeholder_text=tr("bl_test_ph", self.lang))
-        self.bl_clean_folder_btn.configure(text=tr("bl_clean_folder_btn", self.lang))
-        self.bl_export_btn.configure(text=tr("backup_export_btn", self.lang))
-        self.bl_import_btn.configure(text=tr("backup_import_btn", self.lang))
-        self._refresh_blacklist_list()
+            nav_vals = self._nav_values()
+            self.nav_seg.configure(values=nav_vals)
+            if self._active_tab == "logs":
+                self.nav_seg.set("")
+            else:
+                tab_key = {
+                    "lib": "tab_library",
+                    "hist": "tab_history",
+                    "blacklist": "tab_blacklist",
+                    "guide": "tab_guide",
+                    "about": "tab_about",
+                }.get(self._active_tab, "tab_library")
+                self.nav_seg.set(tr(tab_key, self.lang))
 
-        self.guide_page.apply_language(self.lang)
-        self.logs_page.apply_language(self.lang)
+            self.subtle_logs_btn.configure(text=tr("logs_btn_subtle", self.lang))
+            self.open_folder_btn.configure(text=tr("btn_open_dl_folder", self.lang))
+            self._refresh_player_toggle_btn()
+            self._refresh_notes_toggle_btn()
+            self._apply_update_result(self._update_info, manual=False)
+            if self._ctx_menu is not None and self._ctx_menu.winfo_viewable():
+                self._rebuild_context_menus()
 
-        self.about_title_lbl.configure(text=f"{tr('about_title', self.lang)}  v{APP_VERSION}")
-        self.about_author_lbl.configure(text=tr("about_author", self.lang))
-        self.about_desc_lbl.configure(text=tr("about_desc", self.lang))
-        self.about_check_btn.configure(text=tr("about_check_btn", self.lang))
-        self.about_github_btn.configure(text=tr("about_github_btn", self.lang))
-        self.about_profile_btn.configure(text=tr("about_profile_btn", self.lang))
-        self.about_logs_btn.configure(text=tr("about_logs_btn", self.lang))
-        self._apply_update_result(self._update_info, manual=False)
+            self.player_bar.apply_language(self.lang)
 
-        self.notes_panel.apply_language(self.lang)
-        self.player_bar.apply_language(self.lang)
+            # Все вкладки помечаем для ленивого обновления, но видимые обновляем сразу
+            self._dirty_lang_tabs = {"lib", "hist", "blacklist", "guide", "about", "logs", "notes"}
+            if self._active_tab != "guide":
+                self.guide_page.apply_language(self.lang, active=False)
 
-        self.load_tracks(reload_disk=False)
-        self.load_history(reload_db=False)
-        if self._hist_info_is_default:
-            self.hist_info.configure(text=tr("hist_hint", self.lang))
+            if self.notes_open:
+                self._flush_dirty_tab("notes")
+            self._flush_dirty_tab(self._active_tab)
+
+        self._schedule_dirty_tab_warmup()
 
     def _bind_clipboard_shortcuts(self):
         url_inner_entry = getattr(self.entry, "_entry", None)
@@ -3407,12 +4519,14 @@ class App(ctk.CTk):
         return None
 
     def _enable_drag(self, tree: ttk.Treeview, on_drop):
-        st = {"items": [], "start": (0, 0), "moved": False, "row": ""}
+        st = {"items": [], "start": (0, 0), "moved": False, "row": "", "mod": False, "was_multi_hit": False}
 
         def press(e):
             region = tree.identify_region(e.x, e.y)
             row = tree.identify_row(e.y)
-            st.update(items=[], start=(e.x, e.y), moved=False, row=row)
+            is_shift = bool(getattr(e, "state", 0) & 0x0001)
+            is_ctrl = bool(getattr(e, "state", 0) & 0x0004)
+            st.update(items=[], start=(e.x, e.y), moved=False, row=row, mod=(is_shift or is_ctrl), was_multi_hit=False)
             if region in ("heading", "separator"):
                 return None
             if row and self._is_group_row(row):
@@ -3423,12 +4537,48 @@ class App(ctk.CTk):
                 return "break"
             if not row:
                 return None
-            if tree is self.tracks and self.checked_tracks and row in self.checked_tracks:
-                st["items"] = [i for i in self._data_children(tree) if i in self.checked_tracks]
-                return "break"
+
             sel = [i for i in tree.selection() if not self._is_group_row(i)]
+
+            # Shift+клик и Ctrl+клик для выделения диапазона / нескольких треков в библиотеке
+            if tree is self.tracks and (is_shift or is_ctrl):
+                data_rows = self._data_children(self.tracks)
+                if is_shift and row in data_rows:
+                    anchor = self._track_anchor_iid
+                    if not anchor or anchor not in data_rows:
+                        anchor = sel[0] if (sel and sel[0] in data_rows) else row
+                    self._track_anchor_iid = anchor
+                    i1, i2 = data_rows.index(anchor), data_rows.index(row)
+                    lo, hi = (i1, i2) if i1 <= i2 else (i2, i1)
+                    range_rows = data_rows[lo : hi + 1]
+                    if is_ctrl:
+                        self.tracks.selection_add(*range_rows)
+                    else:
+                        self.tracks.selection_set(range_rows)
+                elif is_ctrl:
+                    if row in sel:
+                        self.tracks.selection_remove(row)
+                    else:
+                        self.tracks.selection_add(row)
+                    self._track_anchor_iid = row
+
+                self.tracks.focus(row)
+                self._show_cover_for_track(Path(row))
+                self._update_action_context()
+                cur_sel = [i for i in self.tracks.selection() if not self._is_group_row(i)]
+                st["items"] = cur_sel
+                return "break"
+
+            if tree is self.tracks:
+                self._track_anchor_iid = row
+                if self.checked_tracks and row in self.checked_tracks:
+                    st["items"] = [i for i in self._data_children(tree) if i in self.checked_tracks]
+                    st["was_multi_hit"] = True
+                    return "break"
+
             if row in sel and len(sel) > 1:
                 st["items"] = list(sel)
+                st["was_multi_hit"] = True
                 return "break"
             st["items"] = [row]
             return None
@@ -3441,16 +4591,20 @@ class App(ctk.CTk):
         def release(e):
             tree.configure(cursor="")
             items, moved = st["items"], st["moved"]
+            was_mod = st["mod"]
+            was_multi = st["was_multi_hit"]
+            row_hit = st["row"]
             st["items"] = []
             if not items:
                 return
             if not moved:
-                if tree is self.tracks and st["row"] and not self._is_group_row(st["row"]):
-                    if (self.checked_tracks and st["row"] in self.checked_tracks) or len(tree.selection()) > 1:
-                        tree.selection_set(st["row"])
-                    self._show_cover_for_track(Path(st["row"]))
-                elif len(tree.selection()) > 1 and st["row"]:
-                    tree.selection_set(st["row"])
+                if not was_mod and row_hit and not self._is_group_row(row_hit):
+                    if tree is self.tracks:
+                        if was_multi:
+                            tree.selection_set(row_hit)
+                        self._show_cover_for_track(Path(row_hit))
+                    elif was_multi:
+                        tree.selection_set(row_hit)
                 self._update_action_context()
                 return
             if self.winfo_containing(e.x_root, e.y_root) is self.folders:
@@ -3797,6 +4951,7 @@ class App(ctk.CTk):
     def _refresh_track_check_ui(self):
         self._update_check_badge(self.tracks, self.checked_tracks, self.track_sel_label, self.track_clear_sel_btn)
         self._update_action_context()
+        self._sync_t_head_layout()
 
     def _refresh_hist_check_ui(self):
         self._update_check_badge(self.hist, self.checked_hist, self.hist_sel_label, self.hist_clear_sel_btn)
@@ -3808,6 +4963,9 @@ class App(ctk.CTk):
         self._toggle_all_checks(self.hist, self.checked_hist, self._refresh_hist_check_ui)
 
     def _on_hist_press(self, e):
+        region = self.hist.identify_region(e.x, e.y)
+        if region in ("heading", "separator"):
+            return None
         row = self.hist.identify_row(e.y)
         if row and self._is_group_row(row):
             return "break"
@@ -3815,6 +4973,39 @@ class App(ctk.CTk):
             if row:
                 self._toggle_check_single(self.hist, self.checked_hist, row, self._refresh_hist_check_ui)
             return "break"
+        if not row:
+            return None
+
+        is_shift = bool(getattr(e, "state", 0) & 0x0001)
+        is_ctrl = bool(getattr(e, "state", 0) & 0x0004)
+        data_rows = self._data_children(self.hist)
+        sel = [i for i in self.hist.selection() if not self._is_group_row(i)]
+        if is_shift and row in data_rows:
+            anchor = self._hist_anchor_iid
+            if not anchor or anchor not in data_rows:
+                anchor = sel[0] if (sel and sel[0] in data_rows) else row
+            self._hist_anchor_iid = anchor
+            i1, i2 = data_rows.index(anchor), data_rows.index(row)
+            lo, hi = (i1, i2) if i1 <= i2 else (i2, i1)
+            range_rows = data_rows[lo : hi + 1]
+            if is_ctrl:
+                self.hist.selection_add(*range_rows)
+            else:
+                self.hist.selection_set(range_rows)
+            self.hist.focus(row)
+            self._on_hist_select()
+            return "break"
+        if is_ctrl:
+            if row in sel:
+                self.hist.selection_remove(row)
+            else:
+                self.hist.selection_add(row)
+            self._hist_anchor_iid = row
+            self.hist.focus(row)
+            self._on_hist_select()
+            return "break"
+
+        self._hist_anchor_iid = row
         return None
 
     def _on_hist_double_click(self, e):
@@ -3862,7 +5053,13 @@ class App(ctk.CTk):
             return ((r["artist"] or "").lower(), (r["title"] or "").lower(), rid)
         if col == "status":
             st_map = history_status_map(self.lang)
-            label = st_map.get(r["status"], st_map["error"])[0].lower()
+            label = st_map.get(r["status"], st_map["error"])[0]
+            if r["status"] == "ok_alt":
+                src_col = r["source_url"] if "source_url" in r.keys() else ""
+                prov_lbl = library.provider_name_for_url(src_col or "")
+                if prov_lbl:
+                    orig_lbl = "YT" if downloader.is_youtube_url(r["url"] or "") else "SC"
+                    label = f"✓ {orig_lbl} → {prov_lbl}".lower()
             return (label, r["downloaded_at"] or "", rid)
         return (r["downloaded_at"] or "", rid)
 
@@ -3934,6 +5131,12 @@ class App(ctk.CTk):
         show_date_groups = self.track_sort_col == "date" and len(sorted_items) > 0
         last_bucket = None
 
+        prev_sel = [i for i in self.tracks.selection() if not self._is_group_row(i)]
+        try:
+            prev_y = float(self.tracks.yview()[0])
+        except Exception:
+            prev_y = 0.0
+
         self.tracks.delete(*self.tracks.get_children())
         for idx, (t, (rel_lbl, b_key, b_title)) in enumerate(zip(sorted_items, age_meta)):
             if show_date_groups and b_key != last_bucket:
@@ -3992,6 +5195,18 @@ class App(ctk.CTk):
             self.track_sort_menu.set(preset_lbl)
         finally:
             self._suppress_sort_cb = False
+        if prev_sel:
+            restored = [i for i in prev_sel if self.tracks.exists(i)]
+            if restored:
+                try:
+                    self.tracks.selection_set(restored)
+                except tk.TclError:
+                    pass
+        if prev_y > 0.0:
+            try:
+                self.tracks.yview_moveto(prev_y)
+            except tk.TclError:
+                pass
         self._refresh_track_check_ui()
 
     def load_history(self, reload_db: bool = True):
@@ -4016,6 +5231,12 @@ class App(ctk.CTk):
         show_date_groups = self.hist_sort_col == "date" and len(sorted_rows) > 0
         last_bucket = None
 
+        prev_sel = [i for i in self.hist.selection() if not self._is_group_row(i)]
+        try:
+            prev_y = float(self.hist.yview()[0])
+        except Exception:
+            prev_y = 0.0
+
         self.hist.delete(*self.hist.get_children())
         self.hist_rows = {}
         for idx, (r, (rel_lbl, b_key, b_title)) in enumerate(zip(sorted_rows, age_meta)):
@@ -4035,6 +5256,12 @@ class App(ctk.CTk):
             self.hist_rows[iid] = r
             is_chk = iid in self.checked_hist
             label = st_map.get(r["status"], st_map["error"])[0]
+            if r["status"] == "ok_alt":
+                src_col = r["source_url"] if "source_url" in r.keys() else ""
+                prov_lbl = library.provider_name_for_url(src_col or "")
+                if prov_lbl:
+                    orig_lbl = "YT" if downloader.is_youtube_url(r["url"] or "") else "SC"
+                    label = f"✓ {orig_lbl} → {prov_lbl}"
             tags = (r["status"], "checked") if is_chk else (r["status"],)
             self.hist.insert(
                 "",
@@ -4065,6 +5292,18 @@ class App(ctk.CTk):
             self.hist_sort_menu.set(preset_lbl)
         finally:
             self._suppress_sort_cb = False
+        if prev_sel:
+            restored = [i for i in prev_sel if self.hist.exists(i)]
+            if restored:
+                try:
+                    self.hist.selection_set(restored)
+                except tk.TclError:
+                    pass
+        if prev_y > 0.0:
+            try:
+                self.hist.yview_moveto(prev_y)
+            except tk.TclError:
+                pass
         self._refresh_hist_check_ui()
 
     def _on_hist_select(self, _e=None):
@@ -4211,8 +5450,9 @@ class App(ctk.CTk):
         for iid in sel:
             row = self.hist_rows.get(iid)
             if row:
-                if row["file_path"]:
-                    self.player_bar.release_if_using(Path(row["file_path"]))
+                fp_val = row["path"] if ("path" in row.keys() and row["path"]) else ""
+                if fp_val:
+                    self.player_bar.release_if_using(Path(fp_val))
                 self._enqueue(row["url"])
 
     def copy_link(self):
@@ -4317,6 +5557,21 @@ class App(ctk.CTk):
                     self._set_status(text + pending)
                 elif kind == "player_auto_unloaded":
                     self.player_bar.unload_track()
+                elif kind == "bpm_batch_step":
+                    _, done_n, total_n, stem_n, updated_path = ev
+                    self.progress.set(min(0.98, done_n / max(1, total_n)))
+                    self._set_status(
+                        tr("msg_bpm_batch_progress", self.lang, done=done_n, total=total_n, name=stem_n)
+                    )
+                    if updated_path is not None:
+                        self._refresh_single_track_row(updated_path)
+                elif kind == "bpm_batch_done":
+                    _, total_n = ev
+                    self.progress.set(1.0)
+                    self.progress.burst()
+                    self.load_tracks(reload_disk=True)
+                    self._show_cover_for_track(self._cover_track_path)
+                    self._set_status(tr("msg_bpm_batch_done", self.lang, count=total_n), success=True)
                 elif kind == "sync_toggle":
                     self._refresh_sync_controls()
                     self._update_save_label()
@@ -4328,7 +5583,7 @@ class App(ctk.CTk):
                     self.progress.set(1.0)
                     self._pulse_download_btn(False)
                     if info.get("mode") == "restart":
-                        self._on_close(instant=True)
+                        self._on_close(instant=True, hard_exit=True)
                         return
                     self._set_status(
                         tr("msg_self_update_dev", self.lang, ver=info.get("version") or ""),
@@ -4398,15 +5653,25 @@ class App(ctk.CTk):
             status, shown = "ok_yt", tr("done_yt_fallback_shown", self.lang, name=name)
         elif src == "alt_fallback":
             provider = res.get("alt_provider") or "Alt"
-            note = tr(
-                "done_alt_fallback_note",
-                self.lang,
-                reason=res.get("restriction") or tr("restr_unavailable", self.lang),
-                provider=provider,
-                url=res.get("alt_url") or "",
-                diff=float(res.get("alt_diff") or 0.0),
-            )
-            status, shown = "ok_alt", tr("done_alt_fallback_shown", self.lang, provider=provider, name=name)
+            if downloader.is_youtube_url(url):
+                note = tr(
+                    "done_yt_alt_fallback_note",
+                    self.lang,
+                    provider=provider,
+                    url=res.get("alt_url") or "",
+                    diff=float(res.get("alt_diff") or 0.0),
+                )
+                status, shown = "ok_alt", tr("done_yt_alt_fallback_shown", self.lang, provider=provider, name=name)
+            else:
+                note = tr(
+                    "done_alt_fallback_note",
+                    self.lang,
+                    reason=res.get("restriction") or tr("restr_unavailable", self.lang),
+                    provider=provider,
+                    url=res.get("alt_url") or "",
+                    diff=float(res.get("alt_diff") or 0.0),
+                )
+                status, shown = "ok_alt", tr("done_alt_fallback_shown", self.lang, provider=provider, name=name)
         elif src == "youtube":
             note = tr("done_yt_sc_note", self.lang) if res.get("enriched_from_sc") else tr("done_yt_note", self.lang)
             status, shown = "ok_direct_yt", tr("done_yt_shown", self.lang, name=name)
@@ -4423,7 +5688,22 @@ class App(ctk.CTk):
             stream_note = tr("hist_stream_prefix", self.lang, chain=chain)
             note = f"{stream_note} · {note}" if note else stream_note
 
-        db.save(url, status, res["title"], res["artist"], res["path"], error=note)
+        actual_source_url = str(
+            res.get("source_url")
+            or res.get("yt_url")
+            or res.get("alt_url")
+            or res.get("sc_url")
+            or url
+        ).strip()
+        db.save(
+            url,
+            status,
+            res["title"],
+            res["artist"],
+            res["path"],
+            error=note,
+            source_url=actual_source_url,
+        )
         self.progress.set(1)
         self.progress.burst()
         self._pulse_download_btn(False)
@@ -4622,6 +5902,110 @@ class App(ctk.CTk):
             self._show_cover_for_track(sel[0])
             self.open_cover_viewer(sel[0])
 
+    def _refresh_single_track_row(self, path: Path) -> None:
+        """Точечно обновляет метаданные одной строки трека в таблице и карточке обложки без пересборки списка."""
+        if not path or not path.is_file():
+            return
+        try:
+            st = path.stat()
+            dur, bitrate, sec, kbps, bpm_str, bpm_int, key_str = library._audio_info(path, st.st_mtime, st.st_size)
+        except OSError:
+            return
+        iid = str(path)
+        for item in self._tracks_items:
+            if str(item.get("path")) == iid:
+                item["duration"] = dur
+                item["duration_sec"] = sec
+                item["bitrate"] = bitrate
+                item["bitrate_kbps"] = kbps
+                item["bpm"] = bpm_str
+                item["bpm_int"] = bpm_int
+                item["key"] = key_str
+                item["size_mb"] = st.st_size / 1024 / 1024
+                break
+        if self.tracks.exists(iid):
+            try:
+                cur_vals = list(self.tracks.item(iid, "values") or ())
+                if len(cur_vals) >= 7:
+                    disp_key = audio_analysis.format_key(key_str, self.key_notation) if key_str and key_str != "—" else "—"
+                    cur_vals[1] = bpm_str or "—"
+                    cur_vals[2] = disp_key or "—"
+                    cur_vals[5] = f"{st.st_size / 1024 / 1024:.1f}"
+                    self.tracks.item(iid, values=tuple(cur_vals))
+            except tk.TclError:
+                pass
+        if self._cover_track_path is not None and str(self._cover_track_path) == iid:
+            self._show_cover_for_track(path)
+
+    def open_bpm_key_dialog(self) -> None:
+        """Открывает диалог переопределения / пересчёта BPM и тональности для выбранного трека(ов)."""
+        sel = [p for p in self._sel_tracks() if p.is_file()]
+        if not sel:
+            self._set_status(tr("msg_select_one_track", self.lang), error=True)
+            return
+
+        init_bpm, init_key = "", ""
+        if len(sel) == 1:
+            td = self._track_dict_for_path(sel[0])
+            init_bpm = str(td.get("bpm") or "")
+            init_key = str(td.get("key") or "")
+
+        dlg = BpmKeyDialog(self, sel, initial_bpm=init_bpm, initial_key=init_key, lang=self.lang)
+        self.wait_window(dlg)
+        res = dlg.result
+        if not res:
+            return
+
+        if res.get("mode") == "auto_batch":
+            self.run_batch_bpm_key_reanalysis(sel)
+            return
+
+        raw_bpm = str(res.get("bpm") or "").strip()
+        raw_key = str(res.get("key") or "").strip()
+        is_batch = len(sel) > 1
+        updated = 0
+        last_info = ""
+        try:
+            for p in sel:
+                self._unlock_file_for_downloader(p)
+                td = self._track_dict_for_path(p)
+                target_bpm = raw_bpm if (not is_batch or raw_bpm) else str(td.get("bpm") or "")
+                target_key = raw_key if (not is_batch or raw_key) else str(td.get("key") or "")
+                bpm_c, key_c = library.update_track_bpm_key(p, target_bpm, target_key)
+                self._refresh_single_track_row(p)
+                updated += 1
+                disp_k = audio_analysis.format_key(key_c, self.key_notation) if key_c else "—"
+                last_info = f"{bpm_c or '—'} BPM · {disp_k}"
+            self.player_bar.refresh_key_notation()
+            if updated == 1:
+                self._set_status(tr("msg_bpm_key_saved", self.lang, info=last_info), success=True)
+            else:
+                self._set_status(tr("msg_bpm_batch_done", self.lang, count=updated), success=True)
+        except Exception as exc:
+            self._err(exc)
+
+    def run_batch_bpm_key_reanalysis(self, paths: list[Path]) -> None:
+        """Пакетно пересчитывает BPM и тональность выбранных треков в фоне новым DSP-движком."""
+        items = [p for p in paths if p.is_file()]
+        if not items:
+            return
+        total = len(items)
+
+        def _worker():
+            for idx, p in enumerate(items, 1):
+                self.events.put(("bpm_batch_step", idx - 1, total, p.stem, None))
+                try:
+                    self._unlock_file_for_downloader(p)
+                    info = audio_analysis.analyze_bpm_and_key(p)
+                    if info.get("bpm") or info.get("camelot"):
+                        library.update_track_bpm_key(p, info.get("bpm") or "", info.get("camelot") or "")
+                except Exception as exc:
+                    logger.warn(f"Ошибка пересчёта BPM/Key для {p.name}: {exc}", tag="DSP")
+                self.events.put(("bpm_batch_step", idx, total, p.stem, p))
+            self.events.put(("bpm_batch_done", total))
+
+        threading.Thread(target=_worker, name="bpm-batch-dsp", daemon=True).start()
+
     def add_selected_track_to_notes(self) -> None:
         sel = self._sel_tracks()
         if not sel:
@@ -4730,7 +6114,10 @@ class App(ctk.CTk):
         """Находит аудиофайл записи из истории на диске (даже если он был перемещён внутри библиотеки)."""
         if not row:
             return None
-        raw_fp = str(row["file_path"] or "").strip() if "file_path" in row.keys() else ""
+        keys = set(row.keys()) if hasattr(row, "keys") else set()
+        raw_fp = str(row["path"] or "").strip() if "path" in keys else (
+            str(row["file_path"] or "").strip() if "file_path" in keys else ""
+        )
         if raw_fp:
             p = Path(raw_fp)
             if p.is_file():
@@ -4927,17 +6314,31 @@ class App(ctk.CTk):
             self.current = self.root_dir
             self.refresh()
 
-    def _finalize_close(self):
+    def _finalize_close(self, hard_exit: bool = False):
+        try:
+            self.quit()
+        except Exception:
+            pass
         try:
             self.destroy()
         except tk.TclError:
             pass
+        if hard_exit:
+            os._exit(0)
 
-    def _on_close(self, instant: bool = False):
+    def _on_close(self, instant: bool = False, hard_exit: bool = False):
         if self._closing:
             return
         self._closing = True
-        for aid_attr in ("_folder_pulse_after", "_resize_done_after", "_highlight_after", "_poll_after"):
+        for aid_attr in (
+            "_folder_pulse_after",
+            "_resize_done_after",
+            "_highlight_after",
+            "_poll_after",
+            "_lang_warm_after",
+            "_tracks_cfg_job",
+            "_t_head_job",
+        ):
             aid = getattr(self, aid_attr, None)
             if aid is not None:
                 try:
@@ -4947,6 +6348,8 @@ class App(ctk.CTk):
                 setattr(self, aid_attr, None)
 
         downloader.register_file_unlock_hook(None)
+        if hard_exit:
+            downloader.shutdown_background_pool()
         lb = getattr(self, "_cover_lightbox", None)
         if lb is not None:
             lb.close(instant=True)
@@ -4955,7 +6358,8 @@ class App(ctk.CTk):
         threading.Thread(target=self.bridge.stop, daemon=True).start()
         if self._ctx_menu is not None:
             self._ctx_menu.hide()
+        uninstall_win32_resize_coalescer(self)
         if instant:
-            self._finalize_close()
+            self._finalize_close(hard_exit=hard_exit)
         else:
             play_close_sparkles(self, self._finalize_close)

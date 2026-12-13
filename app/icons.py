@@ -9,6 +9,7 @@ import customtkinter as ctk
 from PIL import Image, ImageDraw, ImageFont, ImageOps, ImageTk
 
 _CHECKBOX_CACHE: dict[int, dict[str, ImageTk.PhotoImage]] = {}
+_GUIDE_BANNERS_CACHE: dict[str, dict[str, ctk.CTkImage]] = {}
 
 
 def _load_pil_font(size: int, bold: bool = False) -> ImageFont.FreeTypeFont | ImageFont.ImageFont:
@@ -271,8 +272,12 @@ def make_cover_preview(
 
 
 def make_guide_illustrations(lang: str = "ru") -> dict[str, ctk.CTkImage]:
-    """Рисует наглядные инфографические баннеры с КРУПНЫМ хорошо читаемым шрифтом для вкладки «Гайд»."""
-    is_en = (lang or "ru").lower() == "en"
+    """Рисует наглядные инфографические баннеры с КРУПНЫМ хорошо читаемым шрифтом для вкладки «Гайд» (с кэшем)."""
+    code = "en" if (lang or "ru").lower().startswith("en") else "ru"
+    cached = _GUIDE_BANNERS_CACHE.get(code)
+    if cached is not None:
+        return cached
+    is_en = code == "en"
 
     # 1) Схема конвейера работы приложения (1480×268 → 740×134)
     w, h = 1480, 268
@@ -354,7 +359,9 @@ def make_guide_illustrations(lang: str = "ru") -> dict[str, ctk.CTkImage]:
         fd.rounded_rectangle((bar_x0, ry + 18, bar_x0 + fill_w, ry + 46), radius=12, fill=(*rgb, 240))
         fd.text((464, ry + 11), note, font=f_note, fill=(241, 245, 249, 255))
 
-    return {
+    res = {
         "workflow": ctk.CTkImage(light_image=flow, dark_image=flow, size=(740, 134)),
         "formats": ctk.CTkImage(light_image=fmt_img, dark_image=fmt_img, size=(740, 200)),
     }
+    _GUIDE_BANNERS_CACHE[code] = res
+    return res

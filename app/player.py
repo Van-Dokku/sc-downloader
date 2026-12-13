@@ -546,13 +546,21 @@ class MiniPlayerBar(ctk.CTkFrame):
         self._on_hide = on_hide
         self._peaks_cache: dict[tuple[str, int], list[float]] = {}
         self._peaks: list[float] = [0.16] * self.WAVE_BARS
+        self._peaks_ver = 0
         self._track_meta: dict = {}
         self._hover_ratio: float | None = None
         self._muted = False
         self._pre_mute_vol = max(0.25, config.get_player_volume())
         self._tick_job: str | None = None
         self._vol_save_job: str | None = None
+        self._wave_redraw_job: str | None = None
         self._cur_vol_icon_key = ""
+        self._last_time_text = "00:00 / 00:00"
+        self._wave_bar_ids: list[int] = []
+        self._wave_bar_colors: list[str] = []
+        self._wave_playhead_id: int | None = None
+        self._wave_playhead_visible = False
+        self._wave_last_geom: tuple[int, int, int] | None = None
 
         self._icons = icons.make_transport_icons()
         self.engine = WaveOutPlayer(on_natural_end=self._handle_natural_end_bg)
@@ -744,17 +752,30 @@ class MiniPlayerBar(ctk.CTkFrame):
         self.wave_canvas = tk.Canvas(
             self,
             bg="#141822",
+            width=120,
             height=max(32, self._bar_height - 20),
             highlightthickness=0,
             bd=0,
             cursor="hand2",
         )
-        self.wave_canvas.pack(side="left", fill=" both".strip(), expand=True, padx=4, pady=8)
-        self.wave_canvas.bind("<Configure>", lambda _e: self._redraw_waveform())
+        self.wave_canvas.pack(side="left", fill="both", expand=True, padx=4, pady=8)
+        self.wave_canvas.bind("<Configure>", self._on_wave_configure)
         self.wave_canvas.bind("<Button-1>", self._on_wave_seek)
         self.wave_canvas.bind("<B1-Motion>", self._on_wave_seek)
         self.wave_canvas.bind("<Motion>", self._on_wave_hover)
         self.wave_canvas.bind("<Leave>", self._on_wave_leave)
+
+    def _on_wave_configure(self, _e=None) -> None:
+        """Коалесцирует события `<Configure>` холста волны для плавного ресайза окна."""
+        if self._wave_redraw_job is None:
+            try:
+                self._wave_redraw_job = self.after(16, self._flush_wave_configure)
+            except tk.TclError:
+                self._wave_redraw_job = None
+
+    def _flush_wave_configure(self) -> None:
+        self._wave_redraw_job = None
+        self._redraw_waveform()
 
     def set_bar_height(self, height: int) -> int:
         """Масштабирует высоту мини-плеера и его звуковой волны при растягивании сплиттером."""
@@ -762,7 +783,7 @@ class MiniPlayerBar(ctk.CTkFrame):
         self._bar_height = clamped
         self.configure(height=clamped)
         self.wave_canvas.configure(height=max(32, clamped - 20))
-        self._redraw_waveform()
+        self._on_wave_configure()
         return clamped
 
     def _set_play_icon(self, playing: bool) -> None:
@@ -846,6 +867,7 @@ class MiniPlayerBar(ctk.CTkFrame):
                 name="waveform-peaks",
                 daemon=True,
             ).start()
+        self._peaks_ver += 1
 
         ok = self.engine.play(p, start_sec=0.0, duration=dur)
         self._set_play_icon(ok)
@@ -862,6 +884,7 @@ class MiniPlayerBar(ctk.CTkFrame):
 
     def _apply_peaks(self, peaks: list[float]) -> None:
         self._peaks = peaks
+        self._peaks_ver += 1
         self._redraw_waveform()
 
     def toggle_play_pause(self) -> None:
@@ -889,10 +912,12 @@ class MiniPlayerBar(ctk.CTkFrame):
         self.engine.unload()
         self._track_meta = {}
         self._peaks = [0.16] * self.WAVE_BARS
+        self._peaks_ver += 1
         self._set_play_icon(False)
         self.title_lbl.configure(text=tr("player_idle_title", self.lang))
         self.sub_lbl.configure(text=tr("player_released_sub", self.lang), text_color="#38bdf8")
-        self.time_lbl.configure(text="00:00 / 00:00")
+        self._last_time_text = "00:00 / 00:00"
+        self.time_lbl.configure(text=self._last_time_text)
         self._redraw_waveform()
 
     def release_if_using(self, target: Path) -> bool:
@@ -909,6 +934,12 @@ class MiniPlayerBar(ctk.CTkFrame):
         return False
 
     def shutdown(self) -> None:
+        if self._wave_redraw_job is not None:
+            try:
+                self.after_cancel(self._wave_redraw_job)
+            except Exception:
+                pass
+            self._wave_redraw_job = None
         if self._tick_job is not None:
             try:
                 self.after_cancel(self._tick_job)
@@ -1001,14 +1032,34 @@ class MiniPlayerBar(ctk.CTkFrame):
 
     def _tick(self) -> None:
         try:
-            pos = self.engine.position()
-            dur = self.engine.duration
-            self.time_lbl.configure(text=f"{_fmt_mmss(pos)} / {_fmt_mmss(dur)}")
-            if self.engine.is_playing or self._hover_ratio is not None:
+            if self.engine.current_path is None:
+                time_txt = "00:00 / 00:00"
+            else:
+                pos = self.engine.position()
+                dur = self.engine.duration
+                time_txt = f"{_fmt_mmss(pos)} / {_fmt_mmss(dur)}"
+            if time_txt != self._last_time_text:
+                self._last_time_text = time_txt
+                self.time_lbl.configure(text=time_txt)
+            if self.engine.current_path is not None and (self.engine.is_playing or self._hover_ratio is not None):
                 self._redraw_waveform()
             self._tick_job = self.after(45, self._tick)
         except tk.TclError:
             self._tick_job = None
+
+    def _ensure_wave_items(self, c: tk.Canvas, count: int) -> None:
+        """Создаёт постоянный пул canvas-примитивов волны и линии плейхеда для переиспользования."""
+        if len(self._wave_bar_ids) == count and self._wave_playhead_id is not None:
+            return
+        c.delete("all")
+        self._wave_bar_ids = [
+            c.create_rectangle(0, 0, 0, 0, fill="#232a3b", outline="")
+            for _ in range(count)
+        ]
+        self._wave_bar_colors = ["#232a3b"] * count
+        self._wave_playhead_id = c.create_line(0, 0, 0, 0, fill="#ffb38a", width=2, state="hidden")
+        self._wave_playhead_visible = False
+        self._wave_last_geom = None
 
     def _redraw_waveform(self) -> None:
         c = self.wave_canvas
@@ -1019,37 +1070,54 @@ class MiniPlayerBar(ctk.CTkFrame):
             return
         if w < 20 or h < 10:
             return
-        c.delete("all")
+
+        peaks = self._peaks
+        n = len(peaks) or self.WAVE_BARS
+        self._ensure_wave_items(c, n)
 
         dur = self.engine.duration
         pos = self.engine.position()
         progress = (pos / dur) if dur > 0 else 0.0
         progress = max(0.0, min(1.0, progress))
 
-        n = len(self._peaks) or self.WAVE_BARS
-        step = w / n
-        bar_w = max(2.0, step * 0.64)
-        mid_y = h / 2.0
-        max_half = max(4.0, (h - 6) / 2.0)
+        geom_key = (w, h, self._peaks_ver)
+        update_geom = geom_key != self._wave_last_geom
+        if update_geom:
+            step = w / n
+            bar_w = max(2.0, step * 0.64)
+            mid_y = h / 2.0
+            max_half = max(4.0, (h - 6) / 2.0)
+            bar_x_pad = (step - bar_w) * 0.5
+            for i, amp in enumerate(peaks):
+                x0 = i * step + bar_x_pad
+                x1 = x0 + bar_w
+                half_h = max(2.0, float(amp) * max_half)
+                c.coords(self._wave_bar_ids[i], x0, mid_y - half_h, x1, mid_y + half_h)
+            self._wave_last_geom = geom_key
 
-        for i, amp in enumerate(self._peaks):
-            x0 = i * step + (step - bar_w) * 0.5
-            x1 = x0 + bar_w
+        cur_path = self.engine.current_path
+        hover_r = self._hover_ratio
+        for i in range(n):
             bar_ratio = (i + 0.5) / n
-            half_h = max(2.0, float(amp) * max_half)
-            y0 = mid_y - half_h
-            y1 = mid_y + half_h
-
-            if self.engine.current_path is None:
+            if cur_path is None:
                 col = "#232a3b"
             elif bar_ratio <= progress:
                 col = "#ff5500"
-            elif self._hover_ratio is not None and bar_ratio <= self._hover_ratio:
+            elif hover_r is not None and bar_ratio <= hover_r:
                 col = "#4a3830"
             else:
                 col = "#2c354a"
-            c.create_rectangle(x0, y0, x1, y1, fill=col, outline="")
+            if col != self._wave_bar_colors[i]:
+                c.itemconfig(self._wave_bar_ids[i], fill=col)
+                self._wave_bar_colors[i] = col
 
-        if self.engine.current_path is not None and dur > 0:
-            px = max(1.0, min(w - 1.0, progress * w))
-            c.create_line(px, 2, px, h - 2, fill="#ffb38a", width=2)
+        if self._wave_playhead_id is not None:
+            if cur_path is not None and dur > 0:
+                px = max(1.0, min(w - 1.0, progress * w))
+                c.coords(self._wave_playhead_id, px, 2, px, h - 2)
+                if not self._wave_playhead_visible:
+                    c.itemconfig(self._wave_playhead_id, state="normal")
+                    self._wave_playhead_visible = True
+            elif self._wave_playhead_visible:
+                c.itemconfig(self._wave_playhead_id, state="hidden")
+                self._wave_playhead_visible = False
