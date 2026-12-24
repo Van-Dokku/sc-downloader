@@ -1,11 +1,11 @@
 **English** | [Русский](README.ru.md)
 
-# SC Downloader (Desktop v1.9.1)
+# SC Downloader (Desktop v1.9.2)
 
 A Windows desktop application for downloading **SoundCloud** and **YouTube** tracks and full playlists/sets in **MP3 320 kbps CBR**, **WAV**, **FLAC**, or **AIFF**, complete with cover art, automatic **BPM & Key** detection (**Camelot Wheel** `8A` ⇄ **Standard Musical Keys** `Am / C`), and transparent source bitrate badges. Includes a resizable library workspace with 120 Hz splitters, a cover-art showcase (up to 440×440 px + lightbox), a built-in waveform Mini-Player, **DJ Sticky Notes**, a Unicode-aware Metadata Blacklist, an illustrated User Guide, background diagnostics logging, instant **English / Russian** UI switching, and a local HTTP bridge (`127.0.0.1:17891`) for **Chrome** and **Firefox** browser extensions.
 
 > [!TIP]
-> **Download ready-to-run build (Windows):** visit [**Releases**](https://github.com/Van-Dokku/sc-downloader/releases), download **`SCDownloader_v1.9.1.zip`**, extract it, and run `SCDownloader.exe` (no Python or FFmpeg installation required).
+> **Download ready-to-run build (Windows):** visit [**Releases**](https://github.com/Van-Dokku/sc-downloader/releases), download **`SCDownloader_v1.9.2.zip`**, extract it, and run `SCDownloader.exe` (no Python or FFmpeg installation required).
 
 ---
 

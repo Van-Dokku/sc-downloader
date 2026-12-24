@@ -237,7 +237,7 @@ def _make_runtime_mock_js(browser_kind: str) -> str:
       lastError: null,
       id: KIND === "firefox" ? "sc-downloader-amo@dokku.ext" : "scdl-chrome-mock",
       getURL(p) {{ return "/" + KIND + "-ext/" + String(p || "").replace(/^\/+/, ""); }},
-      getManifest() {{ return {{ version: KIND === "firefox" ? "1.8.1" : "1.0.1" }}; }},
+      getManifest() {{ return {{ version: KIND === "firefox" ? "1.8.2" : "1.0.2" }}; }},
       sendMessage(payload, cb) {{
         const p = dispatchMessage(payload, {{}});
         if (typeof cb === "function") {{
@@ -953,7 +953,7 @@ def _build_popup_e2e_html(ext_prefix: str, browser_kind: str) -> str:
           return Promise.resolve({ success: true, online: false, permissionGranted: true });
         }
         if (msg.action === "checkUpdate") {
-          return Promise.resolve({ ok: true, hasUpdate: false, currentVersion: "1.8.1" });
+          return Promise.resolve({ ok: true, hasUpdate: false, currentVersion: "1.8.2" });
         }
         if (msg.action === "downloadTrack") {
           return new Promise((resolve) => {
