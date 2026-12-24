@@ -1,68 +1,72 @@
-# SC Downloader (Desktop v1.9 + Firefox v1.8.1)
+**English** | [Русский](README.ru.md)
 
-Программа для Windows: вставляешь ссылку на трек или плейлист с **SoundCloud** или **YouTube**, получаешь студийный файл в одном из 4 форматов (**MP3 320 kbps CBR**, **WAV**, **FLAC**, **AIFF**) с обложкой, автоанализом **BPM / Key** (колесо Камелота `8A` ⇄ классические ноты `Am / C`) и индикацией реального битрейта потока. Включает библиотеку с плавными сплиттерами 120 Гц, витрину обложки до 440×440 px, встроенный мини-плеер со звуковой волной, стикеры **DJ-заметок**, Чёрный список метаданных, иллюстрированный Гайд, фоновый логгер, локализацию **RU / EN** и мост для **расширения Firefox**.
+# SC Downloader (Desktop v1.9.1)
+
+A Windows desktop application for downloading **SoundCloud** and **YouTube** tracks and full playlists/sets in **MP3 320 kbps CBR**, **WAV**, **FLAC**, or **AIFF**, complete with cover art, automatic **BPM & Key** detection (**Camelot Wheel** `8A` ⇄ **Standard Musical Keys** `Am / C`), and transparent source bitrate badges. Includes a resizable library workspace with 120 Hz splitters, a cover-art showcase (up to 440×440 px + lightbox), a built-in waveform Mini-Player, **DJ Sticky Notes**, a Unicode-aware Metadata Blacklist, an illustrated User Guide, background diagnostics logging, instant **English / Russian** UI switching, and a local HTTP bridge (`127.0.0.1:17891`) for **Chrome** and **Firefox** browser extensions.
 
 > [!TIP]
-> **Скачать готовую программу (Windows):** перейдите в раздел [**Releases**](https://github.com/Van-Dokku/sc-downloader/releases) и скачайте **`SCDownloader_v1.9.zip`** — распакуйте и запустите `SCDownloader.exe` (Python и FFmpeg устанавливать не нужно).
+> **Download ready-to-run build (Windows):** visit [**Releases**](https://github.com/Van-Dokku/sc-downloader/releases), download **`SCDownloader_v1.9.1.zip`**, extract it, and run `SCDownloader.exe` (no Python or FFmpeg installation required).
 
 ---
 
-## Возможности
+## Features
 
-- **SoundCloud → MP3 320 kbps CBR:** обычный трек скачивается за 1–4 секунды. Записываются теги ID3v2.3 (`TIT2`, `TPE1`, `TALB`, `TCON`, `TPUB`, `TSRC`, `TDRC`) и квадратная обложка 500×500.
-- **Закрытые треки и обход региональных блокировок (v1.9):** если трек защищён DRM, заблокирован в регионе или доступен только как 30-секундное превью (Go+), программа обогащает официальный код **ISRC** через **Deezer API**, ищет до 4 студийных кандидатов на **YouTube** (`Topic` / `Official Audio`), при включённом `✦ HQ: ВКЛ` проверяет **Яндекс Музыку** через подписку браузера, а при недоступности YouTube проходит открытый каскад без геоблоков: **Audius (320 kbps) → SoundCloud → Bandcamp → Hearthis.at → Dailymotion → Rutube** со строгой сверкой длительности (≤ 4 сек) и отсевом лайвов/переводов/каверов.
-- **YouTube → MP3:** параллельно со скачиванием ищет трек на SoundCloud для обложки и точных тегов.
-- **Мост с расширением Firefox (`127.0.0.1:17891`):** при запущенной программе расширение автоматически подключается к ней и может сохранять треки **синхронно в одну выбранную папку** («🔗 Единая папка»).
-- **Библиотека и История:** вложенные папки, перетаскивание мышью, выбор нескольких строк галочками (`☐`/`☑`), сортировка по колонкам, очистка истории и переключение языка **RU / EN** на лету.
+- **SoundCloud & YouTube → MP3 320 kbps CBR / WAV / FLAC / AIFF:** fast multi-threaded HLS downloads with single-pass MP3 320 kbps CBR encoding and simultaneous DSP BPM/Key analysis (no redundant FFmpeg re-decoding). Writes ID3v2.3 tags (`TIT2`, `TPE1`, `TALB`, `TCON`, `TPUB`, `TSRC`, `TDRC`, `TBPM`, `TKEY`), RIFF `LIST/INFO` chunks for WAV, Vorbis Comments for FLAC, and 500×500 cover art.
+- **Full Playlists & Sets:** fast batch track resolution for SoundCloud sets and YouTube playlists (up to 200 items), interactive track selection dialog with per-batch format selection, and a toggleable *"Save into a subfolder named after the playlist"* option.
+- **Restricted Tracks & Geo-Unblock Fallback:** when a SoundCloud track is DRM-protected, geo-blocked, or restricted to a 30s Go+ preview, SC Downloader enriches ISRC/album metadata via the public **Deezer API**, searches up to 4 studio candidates on **YouTube** (`Topic` / `Official Audio`), optionally checks **Yandex Music** in `✦ HQ: ON` mode via browser cookies, and falls back to an open geo-free cascade (**Audius 320 kbps → Open SoundCloud → Bandcamp → Hearthis.at → Dailymotion → Rutube**) with strict duration matching and live/cover filtering.
+- **YouTube → Audio:** automatically searches SoundCloud in parallel to enrich 500×500 square cover art and clean release tags.
+- **Browser Bridge for Chrome & Firefox (`127.0.0.1:17891`):** while the desktop app is running, browser extensions automatically connect to offload restricted tracks, share a single **"Sync Folder"**, and pick/save directly to any custom PC folder (`/api/pick-folder`, `/api/save-file`).
+- **DJ Library, Mini-Player & Notes:** nested folders, drag-and-drop file organization, multi-select checkboxes (`☐`/`☑`), column sorting & date grouping, waveform Mini-Player with auto file-unlock on overwrite, swipeable DJ Sticky Notes, Metadata Blacklist with Unicode homoglyph normalization, and live **EN / RU** UI language switching.
 
 > [!IMPORTANT]
-> **Про качество.** Итоговый файл всегда MP3 320 kbps CBR (удобно для Rekordbox и Traktor). Реальное качество звука не может быть выше источника. Для клубных выступлений лучше покупать релизы (Beatport, Bandcamp).
+> **About Audio Quality.** Output MP3 files are always encoded at 320 kbps CBR for maximum compatibility with Rekordbox, Serato, and Traktor. Actual audio fidelity cannot exceed the original source stream. For club/commercial sets, always consider purchasing lossless releases on Bandcamp or Beatport.
 
 ---
 
-## Структура проекта
+## Project Structure
 
 ```text
 sc-downloader/
-├── main.py              ← точка входа: запускает окно
+├── main.py              ← entry point: launches the desktop window
 ├── app/
-│   ├── ui.py             ← интерфейс (CustomTkinter), вкладки, сплиттеры 120 Гц, история в плеере
-│   ├── downloader.py     ← «мотор»: SoundCloud / YouTube → MP3 / WAV / FLAC / AIFF + честный битрейт
-│   ├── player.py         ← скрываемый мини-плеер (MCI), эквалайзер волны и авто-освобождение файла
-│   ├── audio_analysis.py ← расчёт BPM и тональности (Камелот 8A ⇄ музыкальные ноты Am / C)
-│   ├── guide.py          ← адаптивный иллюстрированный Гайд (авто-режим значков при узкой ширине)
-│   ├── logger.py         ← фоновое логирование с ротацией 1 МБ и ненавязчивый просмотрщик логов
-│   ├── bridge.py         ← локальный HTTP-мост для Firefox-расширения (127.0.0.1:17891)
-│   ├── blacklist.py      ← чёрный список метаданных с Unicode-нормализацией
-│   ├── notes.py          ← панель DJ-заметок (Sticky Notes) со смахиванием
-│   ├── updater.py        ← проверка и автоустановка обновлений через GitHub Releases
-│   ├── fx.py             ← 120-Гц сплиттеры, синие искорки обновления, всплывающие подсказки
-│   ├── icons.py          ← векторные значки высокого разрешения, инфографики и кэш обложек
-│   ├── library.py        ← операции с папками/треками и диапазоны давности добавления
-│   ├── db.py             ← история скачиваний (SQLite)
-│   ├── i18n.py           ← локализация интерфейса (RU / EN)
-│   ├── embers.py         ← прогресс-бар с анимацией искр
-│   └── config.py         ← пути и настройки (%APPDATA%\SCDownloader)
+│   ├── ui.py             ← CustomTkinter GUI, 120 Hz splitters, playlist picker, bridge handlers
+│   ├── downloader.py     ← download engine: SC / YT → MP3 / WAV / FLAC / AIFF + single-pass MP3
+│   ├── player.py         ← collapsible Mini-Player (MCI), waveform bar, auto file-unlock
+│   ├── audio_analysis.py ← NumPy DSP engine for BPM & Camelot / Musical Key detection
+│   ├── guide.py          ← adaptive illustrated User Guide
+│   ├── logger.py         ← rotating 1 MB background logger & log viewer
+│   ├── bridge.py         ← local HTTP bridge for Chrome / Firefox extensions (127.0.0.1:17891)
+│   ├── blacklist.py      ← metadata blacklist with Unicode normalization
+│   ├── notes.py          ← DJ Sticky Notes panel
+│   ├── updater.py        ← 1-click self-updater via GitHub Releases
+│   ├── fx.py             ← smooth splitters, sparkle buttons, tooltips
+│   ├── icons.py          ← high-DPI vector icons & cover art cache
+│   ├── library.py        ← library folder/track operations & date grouping
+│   ├── db.py             ← download history (SQLite)
+│   ├── i18n.py           ← UI localization (English / Russian)
+│   ├── embers.py         ← animated ember progress bar
+│   └── config.py         ← paths & user settings (%APPDATA%\SCDownloader)
 ├── tools/
-│   ├── make_icon.py      ← генератор icon.ico, logo.png и иконок расширения
-│   ├── make_release.py   ← сборка портативного архива release/SCDownloader_v*.zip
-│   └── release_files/    ← ярлык и инструкция для пользователей
-├── requirements.txt      ← зависимости Python
-├── setup_dev.bat         ← первичная настройка окружения (.venv + ffmpeg)
-├── run.bat               ← запуск из исходников
-└── build.bat             ← сборка .exe и релизного архива `release\SCDownloader_v1.9.zip`
+│   ├── make_icon.py      ← generates icon.ico, logo.png, and extension icons
+│   ├── make_release.py   ← builds portable archive release/SCDownloader_v*.zip
+│   └── release_files/    ← desktop shortcut helper and user readme
+├── requirements.txt      ← Python dependencies
+├── setup_dev.bat         ← one-time dev setup (.venv + ffmpeg)
+├── run.bat               ← run from source
+└── build.bat             ← build .exe and release zip
 ```
 
 ---
 
-## Разработка и сборка
+## Setup from Source & Building
 
-1. Установите [Python 3.10+](https://www.python.org/downloads/) (с галочкой **Add python.exe to PATH**).
-2. Запустите **`setup_dev.bat`** (один раз) — создаст `.venv`, установит библиотеки и скачает `ffmpeg.exe` в `bin/`.
-3. **`run.bat`** — запуск из исходников.
-4. **`build.bat`** — сборка `dist\SCDownloader\SCDownloader.exe` и архива `release\SCDownloader_v1.9.zip`.
+1. Install [Python 3.10+](https://www.python.org/downloads/) (check **Add python.exe to PATH**).
+2. Run **`setup_dev.bat`** once — creates `.venv`, installs dependencies, and downloads `ffmpeg.exe` into `bin/`.
+3. Run **`run.bat`** to start the app from source.
+4. Run **`build.bat`** to package `dist\SCDownloader\SCDownloader.exe` and `release\SCDownloader_v*.zip`.
 
 ---
 
-## Лицензия
-Проект распространяется под лицензией [MIT](LICENSE). Используйте программу только для контента, на скачивание которого у вас есть право.
+## License
+
+This project is licensed under the [MIT License](LICENSE). Use this software only for content you have the right to download.

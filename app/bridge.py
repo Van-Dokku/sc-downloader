@@ -8,10 +8,14 @@ bridge.py — локальный HTTP-мост для связи с браузе
 """
 import json
 import threading
+import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Callable
 
 from . import config, downloader, updater
+
+_JSON_MAX_BODY = 65536
+_SAVE_FILE_MAX_BODY = 256 * 1024 * 1024
 
 
 class BridgeServer:
@@ -23,11 +27,15 @@ class BridgeServer:
         get_folder_name: Callable[[], str],
         get_sync_state: Callable[[], dict] | None = None,
         on_set_sync: Callable[[bool], dict] | None = None,
+        on_pick_folder: Callable[[], dict] | None = None,
+        on_save_file: Callable[[bytes, str, str, str], dict] | None = None,
     ):
         self._on_download = on_download
         self._get_folder_name = get_folder_name
         self._get_sync_state = get_sync_state
         self._on_set_sync = on_set_sync
+        self._on_pick_folder = on_pick_folder
+        self._on_save_file = on_save_file
         self._server: ThreadingHTTPServer | None = None
         self._thread: threading.Thread | None = None
 
@@ -52,7 +60,10 @@ class BridgeServer:
             def _send_cors_headers(self, allow_origin: str) -> None:
                 self.send_header("Access-Control-Allow-Origin", allow_origin)
                 self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
-                self.send_header("Access-Control-Allow-Headers", "Content-Type")
+                self.send_header(
+                    "Access-Control-Allow-Headers",
+                    "Content-Type, X-SCDL-Filename, X-SCDL-Target-Dir, X-SCDL-Subdir",
+                )
                 self.send_header("Access-Control-Allow-Private-Network", "true")
                 self.send_header("Vary", "Origin")
 
@@ -93,6 +104,7 @@ class BridgeServer:
                         "sync_mode": bool(sync_info.get("sync_mode", False)),
                         "sync_folder": str(sync_info.get("sync_folder") or ""),
                         "sync_folder_name": str(sync_info.get("sync_folder_name") or ""),
+                        "custom_folder": config.get_custom_bridge_folder(),
                         "subscriber_hq": config.get_subscriber_hq(),
                         "latest_version": str(upd_info.get("latest_version") or ""),
                     }, allow_origin)
@@ -105,15 +117,100 @@ class BridgeServer:
                     self._send_json(403, {"ok": False, "error": "Origin not allowed"})
                     return
                 path = self.path.split("?")[0]
-                if path not in ("/api/download", "/api/sync"):
+                if path not in ("/api/download", "/api/sync", "/api/pick-folder", "/api/save-file"):
                     self._send_json(404, {"ok": False, "error": "Not found"}, allow_origin)
                     return
 
                 try:
                     length = int(self.headers.get("Content-Length", "0"))
                 except ValueError:
-                    length = 0
-                if length <= 0 or length > 65536:
+                    length = -1
+
+                if path == "/api/save-file":
+                    if length > _SAVE_FILE_MAX_BODY:
+                        self._send_json(413, {"ok": False, "error": "Payload too large"}, allow_origin)
+                        return
+                    if length <= 0:
+                        self._send_json(400, {"ok": False, "error": "Invalid file payload size"}, allow_origin)
+                        return
+                    try:
+                        body = self.rfile.read(length)
+                    except Exception:
+                        self._send_json(400, {"ok": False, "error": "Failed to read body"}, allow_origin)
+                        return
+                    if len(body) > _SAVE_FILE_MAX_BODY:
+                        self._send_json(413, {"ok": False, "error": "Payload too large"}, allow_origin)
+                        return
+                    if len(body) != length:
+                        self._send_json(400, {"ok": False, "error": "Incomplete file body"}, allow_origin)
+                        return
+
+                    filename = urllib.parse.unquote(
+                        str(self.headers.get("X-SCDL-Filename") or ""),
+                        encoding="utf-8",
+                        errors="replace",
+                    ).strip()
+                    target_dir = urllib.parse.unquote(
+                        str(self.headers.get("X-SCDL-Target-Dir") or ""),
+                        encoding="utf-8",
+                        errors="replace",
+                    ).strip()
+                    subdir = urllib.parse.unquote(
+                        str(self.headers.get("X-SCDL-Subdir") or ""),
+                        encoding="utf-8",
+                        errors="replace",
+                    ).strip()
+
+                    if not bridge._on_save_file:
+                        self._send_json(501, {"ok": False, "error": "Save handler unavailable"}, allow_origin)
+                        return
+                    try:
+                        res = bridge._on_save_file(body, filename, target_dir, subdir)
+                    except Exception as e:
+                        self._send_json(500, {"ok": False, "error": str(e) or "Internal error"}, allow_origin)
+                        return
+                    if res and res.get("ok"):
+                        self._send_json(200, res, allow_origin)
+                    else:
+                        code = int((res or {}).get("status") or 400)
+                        payload = {k: v for k, v in (res or {"ok": False, "error": "Save failed"}).items() if k != "status"}
+                        self._send_json(code, payload, allow_origin)
+                    return
+
+                # Строгий лимит 64 КБ для всех JSON-эндпоинтов
+                if path == "/api/pick-folder":
+                    if length > _JSON_MAX_BODY:
+                        self._send_json(413, {"ok": False, "error": "Payload too large"}, allow_origin)
+                        return
+                    if length < 0:
+                        self._send_json(400, {"ok": False, "error": "Invalid request body"}, allow_origin)
+                        return
+                    if length > 0:
+                        try:
+                            raw_pick = self.rfile.read(length).decode("utf-8")
+                            if raw_pick.strip():
+                                json.loads(raw_pick)
+                        except Exception:
+                            self._send_json(400, {"ok": False, "error": "Invalid JSON"}, allow_origin)
+                            return
+                    if not bridge._on_pick_folder:
+                        self._send_json(501, {"ok": False, "error": "Folder picker unavailable"}, allow_origin)
+                        return
+                    try:
+                        res = bridge._on_pick_folder()
+                    except Exception as e:
+                        self._send_json(500, {"ok": False, "error": str(e) or "Internal error"}, allow_origin)
+                        return
+                    if res and res.get("ok"):
+                        self._send_json(200, res, allow_origin)
+                    else:
+                        self._send_json(422, res or {"ok": False, "error": "Pick folder failed"}, allow_origin)
+                    return
+
+                if length > _JSON_MAX_BODY:
+                    self._send_json(413, {"ok": False, "error": "Payload too large"}, allow_origin)
+                    return
+                if length <= 0:
                     self._send_json(400, {"ok": False, "error": "Invalid request body"}, allow_origin)
                     return
 
@@ -142,6 +239,8 @@ class BridgeServer:
                 hq = None if hq_raw is None else bool(hq_raw)
                 sc_token = str((data or {}).get("sc_oauth_token") or "").strip() or None
                 audio_format = str((data or {}).get("format") or "mp3").strip().lower()
+                target_dir = str((data or {}).get("target_dir") or "").strip() or None
+                playlist_subdir = str((data or {}).get("playlist_subdir") or "").strip() or None
 
                 try:
                     res = bridge._on_download(
@@ -149,9 +248,19 @@ class BridgeServer:
                         audio_format=audio_format,
                         subscriber_hq=hq,
                         sc_oauth_token=sc_token,
+                        target_dir=target_dir,
+                        playlist_subdir=playlist_subdir,
                     )
                 except TypeError:
-                    res = bridge._on_download(url)
+                    try:
+                        res = bridge._on_download(
+                            url,
+                            audio_format=audio_format,
+                            subscriber_hq=hq,
+                            sc_oauth_token=sc_token,
+                        )
+                    except TypeError:
+                        res = bridge._on_download(url)
                 except Exception as e:
                     self._send_json(500, {"ok": False, "error": str(e) or "Internal error"}, allow_origin)
                     return

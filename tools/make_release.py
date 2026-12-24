@@ -25,7 +25,7 @@ TOP = "SC Downloader"
 
 # Что из проекта кладём в source/ (без .venv, build, dist и тяжёлого ffmpeg.exe)
 SOURCE_ITEMS = ["app", "tools", "main.py", "SCDownloader.spec", "requirements.txt", "setup_dev.bat", "run.bat",
-                "build.bat", "icon.ico", "logo.png", "README.md", "LICENSE", ".gitignore"]
+                "build.bat", "icon.ico", "logo.png", "README.md", "README.ru.md", "LICENSE", ".gitignore"]
 
 
 def add_tree(zf: zipfile.ZipFile, src: Path, arc_prefix: str) -> None:

@@ -88,6 +88,7 @@ ProgressCallback = Callable[[float, str], None]
 # ════════════════════════════════════════════════════════════════════════════
 FRAGMENT_THREADS = 8        # сколько кусочков HLS-потока качать одновременно
 MP3_BITRATE = "320"         # битрейт итогового MP3 в kbps (CBR — постоянный битрейт)
+MP3_COMPRESSION_LEVEL = 7   # оптимальный уровень сжатия libmp3lame для быстрого CBR 320 kbps (R4)
 MAX_DURATION_DIFF = 8.0     # строгий допуск длительности (сек), отсекающий клипы со вставками и концерты
 ALT_MAX_DURATION_DIFF = 4.0 # ещё более строгий допуск для альтернативных площадок (SC-копии, Bandcamp, DM)
 HTTP_TIMEOUT = 10           # таймаут простых HTTP-запросов (сек)
@@ -1157,7 +1158,19 @@ def _finalize_audio_format(
     elif fmt == "flac":
         codec_args = ["-vn", "-c:a", "flac", "-f", "flac"]
     else:
-        codec_args = ["-vn", "-c:a", "libmp3lame", "-b:a", f"{MP3_BITRATE}k", "-f", "mp3"]
+        codec_args = [
+            "-vn",
+            "-c:a",
+            "libmp3lame",
+            "-b:a",
+            f"{MP3_BITRATE}k",
+            "-compression_level",
+            str(MP3_COMPRESSION_LEVEL),
+            "-threads",
+            "0",
+            "-f",
+            "mp3",
+        ]
 
     cmd = [
         audio_analysis.ffmpeg_exe(),
@@ -1176,6 +1189,172 @@ def _finalize_audio_format(
     return _safe_replace_file(tmp_path, target_path)
 
 
+def encode_mp3_and_analyze_single_pass(
+    src_path: Path | str,
+    out_mp3_path: Path | str,
+    duration_hint: float = 0.0,
+) -> dict:
+    """
+    Кодирует `src_path` в MP3 320 kbps CBR (`-compression_level 7 -threads 0`) и одновременно
+    отдаёт моно PCM 22050 Hz в stdout для расчёта BPM и тональности без повторного запуска FFmpeg.
+    """
+    src = Path(src_path)
+    dst = Path(out_mp3_path)
+    dst.parent.mkdir(parents=True, exist_ok=True)
+
+    same_file = False
+    try:
+        same_file = src.resolve() == dst.resolve()
+    except OSError:
+        same_file = str(src) == str(dst)
+
+    write_target = dst.with_name(f"{dst.stem}.__sp__{dst.suffix or '.mp3'}") if same_file else dst
+
+    dur = float(duration_hint or 0.0)
+    if dur <= 0.0:
+        try:
+            mf = MutagenFile(str(src))
+            dur = float(getattr(getattr(mf, "info", None), "length", 0.0) or 0.0)
+        except Exception:
+            dur = 0.0
+
+    pcm_sr = 22050
+    pcm_opts: list[str] = ["-map", "0:a:0", "-vn"]
+    already_windowed = False
+    if dur > 105.0:
+        start_sec, take_sec = audio_analysis.compute_analysis_window(dur)
+        pcm_opts += ["-ss", f"{start_sec:.2f}", "-t", f"{take_sec:.2f}"]
+        already_windowed = True
+    elif dur > 0.0:
+        already_windowed = True
+    else:
+        # Ограничиваем буфер stdout для неизвестной длительности, чтобы не держать в ОЗУ многочасовые миксы
+        pcm_opts += ["-t", "110.00"]
+
+    pcm_opts += ["-ac", "1", "-ar", str(pcm_sr), "-f", "s16le", "-"]
+
+    cmd = [
+        audio_analysis.ffmpeg_exe(),
+        "-y",
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-i",
+        str(src),
+        "-map",
+        "0:a:0",
+        "-vn",
+        "-c:a",
+        "libmp3lame",
+        "-b:a",
+        f"{MP3_BITRATE}k",
+        "-compression_level",
+        str(MP3_COMPRESSION_LEVEL),
+        "-threads",
+        "0",
+        "-f",
+        "mp3",
+        str(write_target),
+        *pcm_opts,
+    ]
+
+    raw_pcm = b""
+    try:
+        proc = subprocess.run(
+            cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            creationflags=_NO_WINDOW,
+            check=True,
+        )
+        raw_pcm = proc.stdout or b""
+    except Exception:
+        write_target.unlink(missing_ok=True)
+        # Надёжный откат: отдельное кодирование + штатный анализ
+        fallback_cmd = [
+            audio_analysis.ffmpeg_exe(),
+            "-y",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-i",
+            str(src),
+            "-vn",
+            "-c:a",
+            "libmp3lame",
+            "-b:a",
+            f"{MP3_BITRATE}k",
+            "-compression_level",
+            str(MP3_COMPRESSION_LEVEL),
+            "-threads",
+            "0",
+            "-f",
+            "mp3",
+            str(write_target),
+        ]
+        subprocess.run(fallback_cmd, check=True, creationflags=_NO_WINDOW)
+        if same_file:
+            _safe_replace_file(write_target, dst)
+        return audio_analysis.analyze_bpm_and_key(dst, dur)
+
+    if same_file:
+        _safe_replace_file(write_target, dst)
+
+    if len(raw_pcm) < pcm_sr * 3 * 2:
+        return audio_analysis.analyze_bpm_and_key(dst, dur)
+
+    return audio_analysis.analyze_pcm_s16_bytes(
+        raw_pcm,
+        sample_rate=pcm_sr,
+        duration_hint=dur if already_windowed else 0.0,
+        already_windowed=already_windowed,
+    )
+
+
+def _finalize_audio_with_analysis(
+    path: Path,
+    audio_format: str,
+    meta: dict,
+    on_progress: ProgressCallback | None = None,
+    prefix: str = "",
+) -> Path:
+    """
+    Финализирует аудиофайл и для MP3 320 kbps при включённом анализе BPM/Key выполняет
+    кодирование и расчёт BPM/Key в один проход FFmpeg без повторного декодирования.
+    """
+    fmt = config.normalize_audio_format(audio_format)
+    if fmt != "mp3" or not config.get_bpm_key_enabled():
+        return _finalize_audio_format(path, fmt, on_progress, prefix)
+
+    if not path.is_file():
+        for sibling in path.parent.glob(f"{glob_escape(path.stem)}.*"):
+            if sibling.is_file() and not sibling.name.endswith(".part"):
+                path = sibling
+                break
+
+    if not path.is_file():
+        return path
+
+    if on_progress:
+        on_progress(0.94, tr("dl_converting", prefix=prefix, bitrate=MP3_BITRATE))
+
+    target_path = path.with_suffix(".mp3")
+    tmp_path = path.with_name(f"{path.stem}.__conv__.mp3")
+    _unlock_file(target_path)
+
+    dur_hint = float(meta.get("duration") or 0.0)
+    info = encode_mp3_and_analyze_single_pass(path, tmp_path, duration_hint=dur_hint)
+    if info.get("bpm", 0) > 0 and not meta.get("bpm"):
+        meta["bpm"] = str(info["bpm"])
+    if info.get("camelot") and not meta.get("key"):
+        meta["key"] = str(info["camelot"])
+    meta["_analysis_done"] = True
+
+    if path != target_path:
+        path.unlink(missing_ok=True)
+    return _safe_replace_file(tmp_path, target_path)
+
+
 def glob_escape(stem: str) -> str:
     """Экранирует спецсимволы `[` `]` `*` `?` для Path.glob."""
     return re.sub(r"([\[\]*?])", r"[\1]", stem)
@@ -1187,7 +1366,7 @@ def _enrich_bpm_and_key(
     on_progress: ProgressCallback | None = None,
 ) -> None:
     """Вычисляет BPM и тональность Camelot Key (если включено в настройках) и пишет в словарь meta."""
-    if not config.get_bpm_key_enabled() or not path.is_file():
+    if meta.get("_analysis_done") or not config.get_bpm_key_enabled() or not path.is_file():
         return
     if on_progress:
         on_progress(0.96, tr("dl_analyzing_audio"))
@@ -1196,6 +1375,7 @@ def _enrich_bpm_and_key(
         meta["bpm"] = str(info["bpm"])
     if info.get("camelot") and not meta.get("key"):
         meta["key"] = str(info["camelot"])
+    meta["_analysis_done"] = True
 
 
 # ════════════════════════════════════════════════════════════════════════════
@@ -1237,6 +1417,7 @@ def _download_opts(
     subscriber_hq: bool = False,
     alt_player_client: bool = False,
     format_override: str = "",
+    defer_mp3_encode: bool = False,
 ) -> dict:
     """
     Настройки yt-dlp для скачивания одного трека в изолированную рабочую папку `work_dir`.
@@ -1244,9 +1425,12 @@ def _download_opts(
     приоритет HQ-потоков для подписчиков (774/141/bestaudio), ретраи HLS-фрагментов и защиту от зависания сокета.
     """
     codec = _yt_codec_for_format(audio_format)
-    pp: dict = {"key": "FFmpegExtractAudio", "preferredcodec": codec}
-    if codec == "mp3":
-        pp["preferredquality"] = MP3_BITRATE
+    postprocessors: list[dict] = []
+    if not defer_mp3_encode:
+        pp: dict = {"key": "FFmpegExtractAudio", "preferredcodec": codec}
+        if codec == "mp3":
+            pp["preferredquality"] = MP3_BITRATE
+        postprocessors.append(pp)
 
     if format_override:
         fmt = format_override
@@ -1270,8 +1454,12 @@ def _download_opts(
         "http_chunk_size": 10 * 1024 * 1024,                     # большие файлы — кусками по 10 МБ
         "ffmpeg_location": str(ffmpeg_dir()),
         "progress_hooks": [_make_hook(on_progress, prefix, audio_format)],
-        "postprocessors": [pp],
+        "postprocessors": postprocessors,
     }
+    if not defer_mp3_encode and codec == "mp3":
+        opts["postprocessor_args"] = {
+            "extractaudio": ["-compression_level", str(MP3_COMPRESSION_LEVEL), "-threads", "0"]
+        }
     if cookies_from_browser:
         opts["cookiesfrombrowser"] = cookies_from_browser
     if alt_player_client:
@@ -1416,9 +1604,16 @@ def _sc_fast_download(
         dest_dir, _safe_stem(f"{meta['artist']} - {meta['title']}"), audio_format
     )
     ext = _yt_codec_for_format(audio_format)
+    defer_mp3 = (config.normalize_audio_format(audio_format) == "mp3" and config.get_bpm_key_enabled())
     with _isolated_staging_dir() as staging_dir:
         with yt_dlp.YoutubeDL(
-            _download_opts(staging_dir, _escape(stem), on_progress, audio_format=audio_format)
+            _download_opts(
+                staging_dir,
+                _escape(stem),
+                on_progress,
+                audio_format=audio_format,
+                defer_mp3_encode=defer_mp3,
+            )
         ) as ydl:
             ydl.add_default_extra_info(ie_result, ie, info["_resolved_url"])
             result = ydl.process_ie_result(ie_result, download=True)
@@ -1426,7 +1621,7 @@ def _sc_fast_download(
         meta["_source_stream"] = src_s
         meta["_stream_chain"] = chain_s
         raw_path = _resolve_staged_file(staging_dir, _result_path(result, staging_dir / f"{stem}.{ext}"))
-        staged_final = _finalize_audio_format(raw_path, audio_format, on_progress)
+        staged_final = _finalize_audio_with_analysis(raw_path, audio_format, meta, on_progress)
         return _safe_replace_file(staged_final, dest_dir / f"{stem}{staged_final.suffix}")
 
 
@@ -1449,8 +1644,15 @@ def _sc_standard_download(
     else:
         safe_base = ""
         name = "%(uploader)s - %(title)s"
+    defer_mp3 = (config.normalize_audio_format(audio_format) == "mp3" and config.get_bpm_key_enabled())
     with _isolated_staging_dir() as staging_dir:
-        opts = _download_opts(staging_dir, name, on_progress, audio_format=audio_format)
+        opts = _download_opts(
+            staging_dir,
+            name,
+            on_progress,
+            audio_format=audio_format,
+            defer_mp3_encode=defer_mp3,
+        )
         tok = _get_sc_oauth_token(sc_oauth_token) if (subscriber_hq or sc_oauth_token) else ""
         if tok:
             opts["username"] = "oauth"
@@ -1472,7 +1674,7 @@ def _sc_standard_download(
             audio_format,
         )
         raw_path = _resolve_staged_file(staging_dir, _result_path(result, staging_dir / f"{final_stem}.{ext}"))
-        staged_final = _finalize_audio_format(raw_path, audio_format, on_progress)
+        staged_final = _finalize_audio_with_analysis(raw_path, audio_format, meta, on_progress)
         return _safe_replace_file(staged_final, dest_dir / f"{final_stem}{staged_final.suffix}")
 
 
@@ -2594,6 +2796,7 @@ def _download_with_match(
         # Выбираем минимальный по весу видеопоток с полноценным звуком AAC-LC (mp4a.40.2, ≤720p), избегая тяжёлых 1080p/4K
         fmt_override = "bestaudio/best[acodec*=mp4a.40.2][height<=720]/best[height<=720]/best[height<=480]/best"
 
+    defer_mp3 = (config.normalize_audio_format(audio_format) == "mp3" and config.get_bpm_key_enabled())
     with _isolated_staging_dir() as staging_dir:
         def _run(cookies_spec: tuple[str] | None, alt_client: bool = False):
             _clear_dir_contents(staging_dir)
@@ -2607,6 +2810,7 @@ def _download_with_match(
                 subscriber_hq=subscriber_hq,
                 alt_player_client=alt_client,
                 format_override=fmt_override,
+                defer_mp3_encode=defer_mp3,
             )
             with yt_dlp.YoutubeDL(opts) as ydl:
                 return ydl.extract_info(dl_url, download=True)
@@ -2645,7 +2849,9 @@ def _download_with_match(
             src_s, chain_s = "MP3 320 kbps", f"MP3 320 kbps → {target_lbl}"
 
         raw_path = _resolve_staged_file(staging_dir, _result_path(result, staging_dir / f"{stem}.{ext}"))
-        staged_final = _finalize_audio_format(raw_path, audio_format, on_progress, f"{provider}: ")
+        staged_final = _finalize_audio_with_analysis(
+            raw_path, audio_format, clean_meta, on_progress, f"{provider}: "
+        )
 
         # Жёсткая защита от 30-секундных превью прямо в staging_dir ДО переноса в папку пользователя
         target_dur = float(meta.get("duration") or match.get("duration") or 0.0)
@@ -2848,6 +3054,7 @@ def _download_youtube(
     sc_holder: list[Future | None] = [None]
     ext = _yt_codec_for_format(audio_format)
 
+    defer_mp3 = (config.normalize_audio_format(audio_format) == "mp3" and config.get_bpm_key_enabled())
     with _isolated_staging_dir() as staging_dir:
         def _run_yt(cookies_spec: tuple[str] | None, alt_client: bool = False):
             _clear_dir_contents(staging_dir)
@@ -2860,6 +3067,7 @@ def _download_youtube(
                 audio_format=audio_format,
                 subscriber_hq=subscriber_hq,
                 alt_player_client=alt_client,
+                defer_mp3_encode=defer_mp3,
             )
             with yt_dlp.YoutubeDL(opts) as ydl:
                 raw = ydl.extract_info(clean_url, download=False, process=False)
@@ -2955,7 +3163,8 @@ def _download_youtube(
 
         src_s, chain_s = _describe_source_stream(result, audio_format)
         raw_path = _resolve_staged_file(staging_dir, _result_path(result, staging_dir / f"{vid_id}.{ext}"))
-        staged_final = _finalize_audio_format(raw_path, audio_format, on_progress, "YouTube: ")
+        sp_meta: dict = {"duration": dur_val}
+        staged_final = _finalize_audio_with_analysis(raw_path, audio_format, sp_meta, on_progress, "YouTube: ")
         try:
             sc_meta = sc_future.result(timeout=15) if sc_future else None
         except Exception:
@@ -2980,6 +3189,10 @@ def _download_youtube(
             "source_url": actual_yt_url,
             "origin_url": clean_url,
         }
+        if sp_meta.get("_analysis_done"):
+            meta["bpm"] = sp_meta.get("bpm", "")
+            meta["key"] = sp_meta.get("key", "")
+            meta["_analysis_done"] = True
 
         meta = _apply_blacklist(meta)
         meta["source_url"] = actual_yt_url
@@ -3023,27 +3236,77 @@ def extract_playlist_items(url: str, *, subscriber_hq: bool | None = None) -> di
     hq = config.get_subscriber_hq() if subscriber_hq is None else bool(subscriber_hq)
     is_yt = is_youtube_url(full_url)
 
-    # Быстрый путь для небольших сетов SoundCloud через API v2 (если все карточки полные)
+    # Быстрый путь для сетов SoundCloud через API v2 (дозапрос заглушек пачками по 50 через /tracks?ids=...)
     if not is_yt:
         try:
             sc_info = sc_resolve(full_url, subscriber_hq=hq)
             if sc_info.get("kind") == "playlist":
-                raw_tracks = sc_info.get("tracks") or []
-                if raw_tracks and all(t.get("permalink_url") and t.get("title") for t in raw_tracks):
-                    items = []
-                    for t in raw_tracks[:200]:
-                        m = _info_to_meta(t)
+                raw_tracks = (sc_info.get("tracks") or [])[:200]
+                if raw_tracks:
+                    missing_ids: list[str] = []
+                    seen_missing: set[str] = set()
+                    for t in raw_tracks:
+                        if not isinstance(t, dict):
+                            continue
+                        if not (t.get("permalink_url") and t.get("title")):
+                            tid = str(t.get("id") or "").strip()
+                            if tid and tid not in seen_missing:
+                                seen_missing.add(tid)
+                                missing_ids.append(tid)
+
+                    by_id: dict[str, dict] = {}
+                    if missing_ids:
+                        pl_id = str(sc_info.get("id") or "").strip()
+                        pl_secret = str(sc_info.get("secret_token") or "").strip()
+                        if not pl_secret:
+                            m_sec = re.search(r"/(s-[A-Za-z0-9]+)(?:[/?#]|$)", full_url)
+                            pl_secret = m_sec.group(1) if m_sec else ""
+
+                        for pos in range(0, len(missing_ids), 50):
+                            chunk = missing_ids[pos : pos + 50]
+                            query: dict[str, str] = {"ids": ",".join(chunk)}
+                            if pl_id:
+                                query["playlistId"] = pl_id
+                            if pl_secret:
+                                query["playlistSecretToken"] = pl_secret
+                            batch = _sc_call(
+                                "https://api-v2.soundcloud.com/tracks",
+                                query,
+                                subscriber_hq=hq,
+                            )
+                            if isinstance(batch, list):
+                                for tr_obj in batch:
+                                    if isinstance(tr_obj, dict) and tr_obj.get("id"):
+                                        by_id[str(tr_obj["id"])] = tr_obj
+
+                    pl_user = (sc_info.get("user") or {}).get("username") or ""
+                    items: list[dict] = []
+                    for t in raw_tracks:
+                        if not isinstance(t, dict):
+                            continue
+                        full_t = t if (t.get("permalink_url") and t.get("title")) else by_id.get(str(t.get("id") or ""))
+                        if not full_t:
+                            continue
+                        m = _info_to_meta(full_t)
+                        t_url = str(m.get("permalink_url") or "").strip()
+                        if not t_url:
+                            continue
+                        t_secret = str(full_t.get("secret_token") or "").strip()
+                        if t_secret and f"/{t_secret}" not in t_url and "secret_token=" not in t_url:
+                            t_url = f"{t_url.rstrip('/')}/{t_secret}"
                         items.append({
-                            "url": m["permalink_url"],
+                            "url": t_url,
                             "title": m["title"] or "Track",
-                            "artist": m["artist"] or (sc_info.get("user") or {}).get("username") or "",
+                            "artist": m["artist"] or pl_user,
                             "duration": float(m.get("duration") or 0.0),
                         })
-                    return {
-                        "title": (sc_info.get("title") or "SoundCloud Set").strip(),
-                        "url": full_url,
-                        "entries": items,
-                    }
+
+                    if items:
+                        return {
+                            "title": (sc_info.get("title") or "SoundCloud Set").strip(),
+                            "url": full_url,
+                            "entries": items,
+                        }
         except Exception:
             pass
 

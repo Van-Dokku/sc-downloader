@@ -10,6 +10,30 @@ from PIL import Image, ImageDraw, ImageFont, ImageOps, ImageTk
 
 _CHECKBOX_CACHE: dict[int, dict[str, ImageTk.PhotoImage]] = {}
 _GUIDE_BANNERS_CACHE: dict[str, dict[str, ctk.CTkImage]] = {}
+_LAST_ROOT_REF: tk.Misc | None = None
+
+
+def clear_image_caches() -> None:
+    """Сбрасывает кэши изображений Tkinter/CTk при смене или закрытии корневого окна."""
+    global _LAST_ROOT_REF
+    _CHECKBOX_CACHE.clear()
+    _GUIDE_BANNERS_CACHE.clear()
+    _LAST_ROOT_REF = None
+
+
+def _ensure_cache_root(master: tk.Misc | None = None) -> None:
+    """Автоматически очищает кэши при смене или пересоздании корневого окна Tk."""
+    global _LAST_ROOT_REF
+    cur_root = getattr(tk, "_default_root", None)
+    if cur_root is None and master is not None:
+        try:
+            cur_root = master.winfo_toplevel()
+        except tk.TclError:
+            cur_root = None
+    if cur_root is not _LAST_ROOT_REF:
+        _CHECKBOX_CACHE.clear()
+        _GUIDE_BANNERS_CACHE.clear()
+        _LAST_ROOT_REF = cur_root
 
 
 def _load_pil_font(size: int, bold: bool = False) -> ImageFont.FreeTypeFont | ImageFont.ImageFont:
@@ -171,6 +195,7 @@ def _render_squircle_checkbox(
 
 
 def get_checkbox_images(master: tk.Misc) -> dict[str, ImageTk.PhotoImage]:
+    _ensure_cache_root(master)
     top = master.winfo_toplevel()
     key = id(top)
     cached = _CHECKBOX_CACHE.get(key)
@@ -273,6 +298,7 @@ def make_cover_preview(
 
 def make_guide_illustrations(lang: str = "ru") -> dict[str, ctk.CTkImage]:
     """Рисует наглядные инфографические баннеры с КРУПНЫМ хорошо читаемым шрифтом для вкладки «Гайд» (с кэшем)."""
+    _ensure_cache_root()
     code = "en" if (lang or "ru").lower().startswith("en") else "ru"
     cached = _GUIDE_BANNERS_CACHE.get(code)
     if cached is not None:

@@ -110,6 +110,7 @@ STRINGS: dict[str, dict[str, str]] = {
         "sync_btn_on": "🔗 Единая: ВКЛ",
         "sync_pick_btn": "📂 Сменить",
         "dlg_choose_sync_folder": "Выберите единую папку для сохранения треков (Desktop + Браузер)",
+        "dlg_choose_bridge_folder": "Выберите папку на ПК для сохранения треков из браузера",
         "msg_sync_enabled": "Режим единой папки включён: {path}",
         "msg_sync_disabled": "Режим единой папки выключен (обычное сохранение)",
         "yt_cookies_prefix": "YT: {mode}",
@@ -247,6 +248,7 @@ STRINGS: dict[str, dict[str, str]] = {
         "pl_col_num": "№",
         "pl_col_title": "Артист — Название",
         "pl_col_dur": "Длит.",
+        "pl_subdir_chk": "Сохранять в подпапку с названием плейлиста",
         "pl_queued_msg": "Добавлено треков из плейлиста в очередь: {count}",
 
         # Контекстное меню ПКМ
@@ -553,6 +555,7 @@ STRINGS: dict[str, dict[str, str]] = {
         "sync_btn_on": "🔗 Sync: ON",
         "sync_pick_btn": "📂 Change",
         "dlg_choose_sync_folder": "Choose shared sync folder for tracks (Desktop + Browser)",
+        "dlg_choose_bridge_folder": "Choose PC folder for saving tracks from browser",
         "msg_sync_enabled": "Sync folder enabled: {path}",
         "msg_sync_disabled": "Sync folder disabled (standard folders restored)",
         "yt_cookies_prefix": "YT: {mode}",
@@ -690,6 +693,7 @@ STRINGS: dict[str, dict[str, str]] = {
         "pl_col_num": "#",
         "pl_col_title": "Artist — Title",
         "pl_col_dur": "Dur.",
+        "pl_subdir_chk": "Save into a subfolder named after the playlist",
         "pl_queued_msg": "Queued {count} playlist tracks for download",
 
         # Context menus

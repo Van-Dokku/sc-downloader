@@ -152,6 +152,20 @@ def set_sync_folder(path: str | Path) -> str:
     return val
 
 
+def get_custom_bridge_folder() -> str:
+    """Путь к произвольной папке сохранения, выбранной через мост браузера (пустая строка = не выбрана)."""
+    return str(load_settings().get("custom_bridge_folder") or "").strip()
+
+
+def set_custom_bridge_folder(path: str | Path) -> str:
+    """Сохраняет путь к произвольной папке для POST /api/pick-folder и POST /api/save-file."""
+    val = str(path).strip() if path else ""
+    s = load_settings()
+    s["custom_bridge_folder"] = val
+    save_settings(s)
+    return val
+
+
 def get_subscriber_hq() -> bool:
     """Включено ли повышенное качество скачивания для подписчиков (SC Go+ / YT Premium)."""
     return bool(load_settings().get("subscriber_hq", False))

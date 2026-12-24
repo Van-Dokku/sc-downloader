@@ -716,6 +716,72 @@ def _estimate_key_pro(y: np.ndarray, sr: int = 22050) -> tuple[str, str]:
     return best_camelot, best_musical
 
 
+def compute_analysis_window(duration_hint: float = 0.0) -> tuple[float, float]:
+    """
+    Возвращает `(start_sec, take_sec)` для анализа BPM и тональности:
+      • для коротких/средних треков (<= 105 с) — (0.0, 0.0), т.е. весь трек целиком;
+      • для длинных треков (> 105 с) — до 90 с основного тела, начиная с 16% длины.
+    """
+    dur = float(duration_hint or 0.0)
+    if 0.0 < dur <= 105.0:
+        return 0.0, 0.0
+    if dur > 105.0:
+        start_sec = min(max(10.0, dur * 0.16), max(0.0, dur - 92.0))
+        return start_sec, 90.0
+    return 8.0, 85.0
+
+
+def analyze_pcm_s16_bytes(
+    raw: bytes,
+    sample_rate: int = 22050,
+    duration_hint: float = 0.0,
+    already_windowed: bool = False,
+) -> dict:
+    """
+    Вычисляет BPM и тональность (Camelot + классическая нотация) напрямую из готового
+    буфера моно int16 PCM (без повторного запуска FFmpeg декодера).
+    Если `already_windowed=True`, окно уже вырезано на уровне FFmpeg и повторно не обрезается.
+    """
+    usable = len(raw) - (len(raw) % 2)
+    if usable <= 0:
+        return {"bpm": 0, "bpm_exact": 0.0, "camelot": "", "musical_key": ""}
+
+    pcm = np.frombuffer(memoryview(raw)[:usable], dtype="<i2")
+    y_full = pcm.astype(np.float32) * np.float32(1.0 / 32768.0)
+
+    if already_windowed:
+        y = y_full
+    else:
+        dur = float(duration_hint or 0.0)
+        if dur <= 0.0 and sample_rate > 0:
+            dur = float(y_full.size) / float(sample_rate)
+
+        start_sec, take_sec = compute_analysis_window(dur)
+        if start_sec > 0.0 or take_sec > 0.0:
+            s0 = max(0, int(round(start_sec * sample_rate)))
+            if take_sec > 0.0:
+                s1 = min(y_full.size, s0 + int(round(take_sec * sample_rate)))
+            else:
+                s1 = y_full.size
+            y = y_full[s0:s1]
+            if y.size < sample_rate * 3 and s0 > 0:
+                y = y_full[:min(y_full.size, int(round(90.0 * sample_rate)))]
+        else:
+            y = y_full
+
+    if y.size < sample_rate * 2:
+        return {"bpm": 0, "bpm_exact": 0.0, "camelot": "", "musical_key": ""}
+
+    bpm, bpm_exact = _estimate_bpm_pro(y, sr=sample_rate)
+    camelot, musical = _estimate_key_pro(y, sr=sample_rate)
+    return {
+        "bpm": bpm,
+        "bpm_exact": bpm_exact,
+        "camelot": camelot,
+        "musical_key": musical,
+    }
+
+
 def analyze_bpm_and_key(audio_path: Path, duration_hint: float = 0.0) -> dict:
     """
     Высокоточный анализ BPM и тональности (Camelot + классическая нотация) аудиофайла.
@@ -734,14 +800,7 @@ def analyze_bpm_and_key(audio_path: Path, duration_hint: float = 0.0) -> dict:
             dur = 0.0
 
     sr = 22050
-    if 0.0 < dur <= 105.0:
-        start_sec, take_sec = 0.0, 0.0
-    elif dur > 105.0:
-        # Захватываем основное тело трека (от 16% длины до 90 секунд: дроп 1 + развитие + дроп 2), минуя голое DJ-интро
-        start_sec = min(max(10.0, dur * 0.16), max(0.0, dur - 92.0))
-        take_sec = 90.0
-    else:
-        start_sec, take_sec = 8.0, 85.0
+    start_sec, take_sec = compute_analysis_window(dur)
 
     y = _decode_mono_f32(audio_path, sample_rate=sr, start_sec=start_sec, duration_sec=take_sec)
     if y.size < sr * 3 and start_sec > 0.0:

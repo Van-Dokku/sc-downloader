@@ -15,6 +15,7 @@ import queue
 import re
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import tkinter as tk
@@ -22,6 +23,7 @@ from tkinter import filedialog, messagebox, ttk
 import webbrowser
 
 import customtkinter as ctk
+from mutagen import File as MutagenFile
 from PIL import Image
 
 from . import audio_analysis, blacklist, config, db, downloader, icons, library, logger, updater
@@ -111,6 +113,7 @@ HISTORY_STATUS_COLORS = {
 }
 
 _GROUP_PREFIX = "__grp__:"
+_FALLBACK_BRIDGE_SAVE_LOCK = threading.Lock()
 _DEFAULT_LAYOUT = {
     "folders_w": 236,
     "actions_w": 176,
@@ -890,6 +893,8 @@ class PlaylistPickerDialog(ctk.CTkToplevel):
         self._chk_imgs = icons.get_checkbox_images(self)
         pl_title = str(playlist_data.get("title") or "Playlist")
         self.entries: list[dict] = list(playlist_data.get("entries") or [])
+        self.playlist_title: str = pl_title
+        self.save_in_subdir: bool = True
         self.selected_urls: list[str] = []
         self.chosen_format: str = config.normalize_audio_format(default_format)
 
@@ -1014,6 +1019,24 @@ class PlaylistPickerDialog(ctk.CTkToplevel):
         foot = ctk.CTkFrame(self, fg_color="transparent")
         foot.pack(fill="x", padx=16, pady=(0, 14))
 
+        self.subdir_var = tk.BooleanVar(value=True)
+        self.subdir_chk = ctk.CTkCheckBox(
+            foot,
+            text=tr("pl_subdir_chk", lang),
+            variable=self.subdir_var,
+            onvalue=True,
+            offvalue=False,
+            checkbox_width=18,
+            checkbox_height=18,
+            corner_radius=5,
+            fg_color=ACCENT,
+            hover_color=ACCENT_HOVER,
+            border_color=BTN_BORDER,
+            text_color=FG,
+            font=ctk.CTkFont(size=12),
+        )
+        self.subdir_chk.pack(side="left", pady=4)
+
         self.dl_btn = ctk.CTkButton(
             foot,
             text=tr("pl_download_btn", lang, count=len(self._checked)),
@@ -1091,6 +1114,7 @@ class PlaylistPickerDialog(ctk.CTkToplevel):
         )
 
     def _confirm(self) -> None:
+        self.save_in_subdir = bool(self.subdir_var.get())
         ordered = sorted(int(i) for i in self._checked)
         self.selected_urls = [self.entries[i]["url"] for i in ordered if 0 <= i < len(self.entries)]
         self.destroy()
@@ -1160,6 +1184,7 @@ class App(ctk.CTk):
 
         self.jobs: queue.Queue = queue.Queue()
         self.events: queue.Queue = queue.Queue()
+        self._bridge_save_lock = threading.Lock()
 
         # Состояние интерфейса, ресайза, анимаций и обновлений
         self._active_tab = "lib"
@@ -1214,12 +1239,14 @@ class App(ctk.CTk):
 
         setup_tree_style()
 
-        # Локальный HTTP-мост для Firefox-расширения
+        # Локальный HTTP-мост для браузерных расширений (Firefox / Chrome)
         self.bridge = BridgeServer(
             on_download=self.download_from_bridge,
             get_folder_name=lambda: self._target_download_dir().name,
             get_sync_state=self.get_sync_state,
             on_set_sync=self.apply_sync_from_bridge,
+            on_pick_folder=self.pick_folder_from_bridge,
+            on_save_file=self.save_file_from_bridge,
         )
         self.bridge_online = self.bridge.start()
         logger.install_exception_hooks(self)
@@ -5396,8 +5423,17 @@ class App(ctk.CTk):
         dlg = PlaylistPickerDialog(self, pl_data, default_format=fmt, lang=self.lang)
         self.wait_window(dlg)
         if dlg.selected_urls:
+            pl_dest: Path | None = None
+            if dlg.save_in_subdir:
+                pl_name = downloader._safe_stem(str(pl_data.get("title") or "Playlist"), "Playlist")
+                pl_dest = self._target_download_dir() / pl_name
             for item_url in dlg.selected_urls:
-                self._enqueue(item_url, audio_format=dlg.chosen_format, is_playlist_item=True)
+                self._enqueue(
+                    item_url,
+                    audio_format=dlg.chosen_format,
+                    is_playlist_item=True,
+                    dest_dir=pl_dest,
+                )
             self._set_status(tr("pl_queued_msg", self.lang, count=len(dlg.selected_urls)), success=True)
         else:
             self._set_status(tr("status_ready", self.lang))
@@ -5409,15 +5445,64 @@ class App(ctk.CTk):
         subscriber_hq: bool | None = None,
         sc_oauth_token: str | None = None,
         is_playlist_item: bool = False,
+        dest_dir: Path | None = None,
     ):
         fmt = config.normalize_audio_format(audio_format or self.audio_format)
         hq = self.subscriber_hq if subscriber_hq is None else bool(subscriber_hq)
+        target_dir = dest_dir if dest_dir is not None else self._target_download_dir()
         self.jobs.put(
-            (url, self._target_download_dir(), None, None, fmt, hq, sc_oauth_token, is_playlist_item)
+            (url, target_dir, None, None, fmt, hq, sc_oauth_token, is_playlist_item)
         )
         self.progress.set(0)
         self._pulse_download_btn(True)
         self._set_status(tr("msg_queued", self.lang, count=self.jobs.qsize()))
+
+    @staticmethod
+    def _sanitize_bridge_subdir(raw: str) -> tuple[bool, str]:
+        val = str(raw or "").strip()
+        if not val:
+            return True, ""
+        if "\x00" in val or "/" in val or "\\" in val or ":" in val or val in (".", "..") or ".." in val:
+            return False, ""
+        safe = downloader._safe_stem(val, "")
+        if not safe or safe in (".", ".."):
+            return False, ""
+        return True, safe
+
+    def _resolve_bridge_dest_dir(
+        self,
+        target_dir: str | None = None,
+        playlist_subdir: str | None = None,
+        *,
+        use_custom_fallback: bool = False,
+    ) -> tuple[bool, Path | None, str]:
+        t_raw = str(target_dir or "").strip()
+        if t_raw:
+            if "\x00" in t_raw:
+                return False, None, "Invalid target directory"
+            p = Path(t_raw)
+            if ".." in p.parts or not p.is_absolute():
+                return False, None, "Invalid target directory"
+            base = p
+        elif use_custom_fallback:
+            custom = config.get_custom_bridge_folder()
+            base = Path(custom) if custom else self._target_download_dir()
+        else:
+            base = self._target_download_dir()
+
+        s_raw = str(playlist_subdir or "").strip()
+        if s_raw:
+            ok_sub, safe_sub = self._sanitize_bridge_subdir(s_raw)
+            if not ok_sub:
+                return False, None, "Invalid playlist_subdir"
+            dest = base / safe_sub
+            try:
+                if not library.is_within(dest.resolve(), base.resolve()):
+                    return False, None, "Path traversal denied"
+            except OSError:
+                return False, None, "Invalid playlist_subdir"
+            return True, dest, ""
+        return True, base, ""
 
     def download_from_bridge(
         self,
@@ -5425,17 +5510,132 @@ class App(ctk.CTk):
         audio_format: str = "mp3",
         subscriber_hq: bool | None = None,
         sc_oauth_token: str | None = None,
+        target_dir: str | None = None,
+        playlist_subdir: str | None = None,
     ) -> dict:
+        ok_dir, dest, err_msg = self._resolve_bridge_dest_dir(
+            target_dir, playlist_subdir, use_custom_fallback=False
+        )
+        if not ok_dir or dest is None:
+            return {"ok": False, "error": err_msg or "Invalid target directory"}
         done_event = threading.Event()
         result_box: dict = {}
         fmt = config.normalize_audio_format(audio_format)
         hq = self.subscriber_hq if subscriber_hq is None else bool(subscriber_hq)
         self.jobs.put(
-            (url, self._target_download_dir(), done_event, result_box, fmt, hq, sc_oauth_token, False)
+            (url, dest, done_event, result_box, fmt, hq, sc_oauth_token, False)
         )
         if not done_event.wait(timeout=120):
             return {"ok": False, "error": tr("msg_bridge_timeout", self.lang)}
         return result_box
+
+    def pick_folder_from_bridge(self) -> dict:
+        """Открывает стандартный диалог выбора папки строго в главном потоке Tkinter."""
+        done_event = threading.Event()
+        result_box: dict = {}
+        self.events.put(("bridge_pick_folder", done_event, result_box))
+        if not done_event.wait(timeout=120):
+            return {"ok": False, "error": tr("msg_bridge_timeout", self.lang)}
+        return result_box
+
+    def save_file_from_bridge(
+        self,
+        body: bytes,
+        filename: str,
+        target_dir: str = "",
+        subdir: str = "",
+    ) -> dict:
+        """Атомарно сохраняет готовый аудиофайл от браузерного расширения в произвольную папку ПК."""
+        if not body:
+            return {"ok": False, "status": 400, "error": "Empty file body"}
+
+        raw_name = str(filename or "").strip()
+        if not raw_name:
+            raw_name = "track.mp3"
+        if "\x00" in raw_name or "/" in raw_name or "\\" in raw_name or ":" in raw_name:
+            return {"ok": False, "status": 400, "error": "Invalid filename"}
+        p_name = Path(raw_name)
+        if ".." in p_name.parts or p_name.name in ("", ".", ".."):
+            return {"ok": False, "status": 400, "error": "Invalid filename"}
+
+        ext = p_name.suffix.lower()
+        if ext not in downloader.ALLOWED_OUTPUT_EXTS:
+            ext = ".mp3"
+        stem = downloader._safe_stem(p_name.stem, "track")
+
+        ok_dir, dest, err_msg = self._resolve_bridge_dest_dir(
+            target_dir, subdir, use_custom_fallback=True
+        )
+        if not ok_dir or dest is None:
+            return {"ok": False, "status": 400, "error": err_msg or "Invalid destination"}
+
+        try:
+            dest.mkdir(parents=True, exist_ok=True)
+        except OSError as exc:
+            return {"ok": False, "status": 422, "error": str(exc) or "Cannot create folder"}
+
+        tmp_path: Path | None = None
+        save_lock = getattr(self, "_bridge_save_lock", None) or _FALLBACK_BRIDGE_SAVE_LOCK
+        try:
+            fd, tmp_name = tempfile.mkstemp(prefix=".scdl_tmp_", suffix=ext, dir=str(dest))
+            tmp_path = Path(tmp_name)
+            with os.fdopen(fd, "wb") as f:
+                f.write(body)
+                f.flush()
+                os.fsync(f.fileno())
+
+            # Атомарно выбираем свободное имя и переносим временный файл под блокировкой (защита от TOCTOU)
+            with save_lock:
+                candidate = dest / f"{stem}{ext}"
+                if candidate.exists():
+                    for idx in range(2, 10000):
+                        alt = dest / f"{stem} ({idx}){ext}"
+                        if not alt.exists():
+                            candidate = alt
+                            break
+                    else:
+                        candidate = dest / f"{stem} ({int(time.time() * 1000) % 1000000}){ext}"
+                os.replace(tmp_path, candidate)
+                tmp_path = None
+        except Exception as exc:
+            return {"ok": False, "status": 500, "error": str(exc) or "Failed to write file"}
+        finally:
+            if tmp_path is not None:
+                tmp_path.unlink(missing_ok=True)
+
+        title = candidate.stem
+        artist = ""
+        if " - " in candidate.stem:
+            artist, title = [s.strip() for s in candidate.stem.split(" - ", 1)]
+        try:
+            mf = MutagenFile(str(candidate))
+            tags = getattr(mf, "tags", None)
+            if tags:
+                t_val = tags.get("TIT2") or tags.get("title")
+                a_val = tags.get("TPE1") or tags.get("artist")
+                if t_val:
+                    t_txt = getattr(t_val, "text", t_val)
+                    if isinstance(t_txt, list) and t_txt:
+                        title = str(t_txt[0]).strip() or title
+                    elif t_txt:
+                        title = str(t_txt).strip() or title
+                if a_val:
+                    a_txt = getattr(a_val, "text", a_val)
+                    if isinstance(a_txt, list) and a_txt:
+                        artist = str(a_txt[0]).strip() or artist
+                    elif a_txt:
+                        artist = str(a_txt).strip() or artist
+        except Exception:
+            pass
+
+        self.events.put(("bridge_file_saved", candidate, title, artist))
+        return {
+            "ok": True,
+            "path": str(candidate),
+            "filename": candidate.name,
+            "title": title,
+            "artist": artist,
+        }
 
     def _sel_hist(self) -> list[str]:
         if self.checked_hist:
@@ -5575,6 +5775,60 @@ class App(ctk.CTk):
                 elif kind == "sync_toggle":
                     self._refresh_sync_controls()
                     self._update_save_label()
+                elif kind == "bridge_pick_folder":
+                    _, done_event, result_box = ev
+                    try:
+                        initial = config.get_custom_bridge_folder() or str(self._target_download_dir())
+                        try:
+                            self.lift()
+                            self.focus_force()
+                        except tk.TclError:
+                            pass
+                        chosen = filedialog.askdirectory(
+                            parent=self,
+                            title=tr("dlg_choose_bridge_folder", self.lang),
+                            initialdir=initial,
+                        )
+                        if chosen:
+                            saved = config.set_custom_bridge_folder(Path(chosen))
+                            result_box.update({
+                                "ok": True,
+                                "cancelled": False,
+                                "path": saved,
+                                "name": Path(saved).name,
+                            })
+                        else:
+                            result_box.update({"ok": True, "cancelled": True, "path": "", "name": ""})
+                    except Exception as exc:
+                        result_box.update({"ok": False, "error": str(exc) or "Folder dialog failed"})
+                    finally:
+                        done_event.set()
+                elif kind == "bridge_file_saved":
+                    _, saved_path, b_title, b_artist = ev
+                    name = f"{b_artist} — {b_title}" if b_artist else b_title
+                    db.save(
+                        str(saved_path),
+                        "ok",
+                        b_title,
+                        b_artist,
+                        str(saved_path),
+                        error="Browser Bridge",
+                    )
+                    self._set_status(tr("done_sc_shown", self.lang, name=name), success=True)
+                    self._boost_folder_pulse()
+                    if isinstance(saved_path, Path) and saved_path.exists():
+                        self._last_downloaded_path = saved_path
+                        self._show_last_dl_banner(saved_path)
+                        if library.is_within(saved_path.parent, self.root_dir):
+                            self.current = saved_path.parent
+                            if self.folders.exists(str(self.current)):
+                                self.folders.selection_set(str(self.current))
+                                self.folders.see(str(self.current))
+                            self._update_save_label()
+                    self.load_tracks()
+                    self.load_history()
+                    if isinstance(saved_path, Path):
+                        self._highlight_downloaded_track(saved_path)
                 elif kind == "update_checked":
                     self._apply_update_result(ev[1], ev[2])
                 elif kind == "self_update_done":
@@ -6323,6 +6577,7 @@ class App(ctk.CTk):
             self.destroy()
         except tk.TclError:
             pass
+        icons.clear_image_caches()
         if hard_exit:
             os._exit(0)
 
